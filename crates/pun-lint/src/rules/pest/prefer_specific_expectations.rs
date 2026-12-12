@@ -1,3 +1,5 @@
+//! pest-plugin-rector's `SimplifyToLiteralBooleanRector`.
+
 use mago_syntax::cst::{Argument, Expression, Literal, Node, NodeKind};
 
 use super::{Is, Trinary, expect_argument, is_name, matcher_subject, set_call_arguments, type_is};

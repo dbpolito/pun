@@ -10832,7 +10832,7 @@
         "lint-strict",
         "pest/coding-style"
       ],
-      "fix": "unsafe",
+      "fix": "mixed",
       "ecosystem": "pest",
       "tools": [
         "mago",
@@ -10841,7 +10841,6 @@
       ],
       "upstream": [
         "Pest\\Rector\\Rules\\SimplifyToLiteralBooleanRector",
-        "Pun/use_specific_expectations",
         "SimplifyToLiteralBoolean",
         "SimplifyToLiteralBooleanRector",
         "use-specific-expectations"
