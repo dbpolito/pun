@@ -42,7 +42,7 @@ impl Carbon {
 
 /// The lowercased class names `class` extends or implements, itself included, read before the codebase is
 /// populated.
-fn ancestors(codebase: &CodebaseMetadata, class: Word, out: &mut Vec<Word>) {
+pub(crate) fn ancestors(codebase: &CodebaseMetadata, class: Word, out: &mut Vec<Word>) {
     if out.contains(&class) || out.len() > 256 {
         return;
     }
@@ -90,7 +90,7 @@ fn signature(
             let is_static = f.method_metadata.as_ref().is_some_and(|m| m.is_static);
             Some((f, is_static))
         }
-        Definition::Mixin(_) => None,
+        Definition::Mixin(_) | Definition::Returned(..) => None,
     }
 }
 

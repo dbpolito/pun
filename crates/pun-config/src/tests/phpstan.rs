@@ -58,7 +58,6 @@ parameters:
         - stubs/Foo.stub
     scanFiles:
         - stubs/debugbar.php
-        - vendor/foo/bar/scanned.php
     scanDirectories:
         - app/Legacy
     bootstrapFiles:
@@ -110,10 +109,10 @@ final class GeneratedConfig
     ),
     'version' => '3.15.1',
   ),
-  'phpstan/phpstan-mockery' => 
+  'phpstan/phpstan-webmozart-assert' => 
   array (
-    'install_path' => '/p/vendor/phpstan/phpstan-mockery',
-    'relative_install_path' => '../../phpstan-mockery',
+    'install_path' => '/p/vendor/phpstan/phpstan-webmozart-assert',
+    'relative_install_path' => '../../phpstan-webmozart-assert',
     'extra' => 
     array (
       'includes' => 
@@ -147,6 +146,24 @@ final class GeneratedConfig
 }
 ";
 
+/// Issue #144: PHPStan reads stubFiles and scanFiles under vendor/, such as php-stubs/wordpress-stubs, so they are
+/// migrated; a built-in extension's own (Larastan's) come back with the extension.
+#[test]
+fn migrates_vendor_stubs_but_not_a_built_in_extensions() {
+    let neon = "includes:\n    - vendor/larastan/larastan/extension.neon\nparameters:\n    level: 5\n    stubFiles:\n        - vendor/php-stubs/wordpress-stubs/wordpress-stubs.php\n    scanFiles:\n        - vendor/php-stubs/acf-pro-stubs/acf-pro-stubs.php\n";
+    let larastan = "parameters:\n    stubFiles:\n        - stubs/Model.stub\n    scanFiles:\n        - stubs/Helpers.php\n";
+    let d = project(
+        neon,
+        &[("vendor/larastan/larastan/extension.neon", larastan)],
+    );
+    let p = from_phpstan(&d, &d.join("phpstan.neon")).unwrap();
+    assert_eq!(
+        p.stubs,
+        ["vendor/php-stubs/wordpress-stubs/wordpress-stubs.php"]
+    );
+    assert_eq!(p.scan, ["vendor/php-stubs/acf-pro-stubs/acf-pro-stubs.php"]);
+}
+
 #[test]
 fn reads_level_paths_ignores_and_includes() {
     let d = project(
@@ -155,7 +172,7 @@ fn reads_level_paths_ignores_and_includes() {
             ("vendor/larastan/larastan/extension.neon", ""),
             ("vendor/foo/bar/rules.neon", ""),
             ("vendor/phpstan/phpstan/conf/extra.neon", ""),
-            ("vendor/phpstan/phpstan-mockery/extension.neon", ""),
+            ("vendor/phpstan/phpstan-webmozart-assert/extension.neon", ""),
             ("vendor/nesbot/carbon/extension.neon", ""),
             ("vendor/phpstan/phpstan-strict-rules/rules.neon", ""),
             (
@@ -177,7 +194,6 @@ fn reads_level_paths_ignores_and_includes() {
     assert_eq!(p.paths, ["app", "tests"]);
     assert_eq!(p.exclude, ["app/Legacy", "/tmp"]);
     assert_eq!(p.stubs, ["stubs/Foo.stub"]);
-    // the scanned and bootstrap files outside vendor (an extension's come with the extension)
     assert_eq!(p.scan, ["stubs/debugbar.php", "app/Legacy"]);
     assert_eq!(p.bootstrap, ["tests/bootstrap.php"]);
     assert_eq!(p.baselines, ["phpstan-baseline.neon"]);
@@ -197,7 +213,7 @@ fn reads_level_paths_ignores_and_includes() {
         [
             "build/custom.neon",
             "foo/bar",
-            "phpstan/phpstan-mockery",
+            "phpstan/phpstan-webmozart-assert",
             "parameter additionalConstructors",
             "parameter checkBenevolentUnionTypes",
             "parameter checkMissingTypehints",
@@ -284,6 +300,66 @@ fn reads_level_paths_ignores_and_includes() {
         ),
         "{}",
         parts.render()
+    );
+}
+
+#[test]
+fn turns_on_the_extensions_phpstan_loads() {
+    let neon = "includes:\n    - vendor/phpstan/phpstan-mockery/extension.neon\n    - vendor/tomasvotruba/type-coverage/config/extension.neon\nparameters:\n    level: 5\n";
+    let d = project(
+        neon,
+        &[
+            ("vendor/phpstan/phpstan-mockery/extension.neon", ""),
+            (
+                "vendor/tomasvotruba/type-coverage/config/extension.neon",
+                "",
+            ),
+        ],
+    );
+    let p = from_phpstan(&d, &d.join("phpstan.neon")).unwrap();
+    assert!(p.unsupported.is_empty(), "{:?}", p.unsupported);
+    // What composer.lock turned on: carbon stays on, and disallowed-calls goes off, as PHPStan doesn't load it.
+    let mut parts = Parts {
+        extensions: "carbon = \"on\"\ndisallowed-calls = \"on\"\n".into(),
+        ..Parts::default()
+    };
+    compose(&d, &mut parts, &p).unwrap();
+    assert_eq!(
+        parts.extensions,
+        "carbon = \"on\"\nmockery = \"on\"\ndisallowed-calls = \"off\"\ntype-coverage = \"on\"\n"
+    );
+    let cfg = crate::from_toml(&d, &parts.render()).unwrap();
+    let on: Vec<&str> = cfg.extensions.iter().map(|e| e.id).collect();
+    assert_eq!(on, ["carbon", "mockery", "type-coverage"]);
+}
+
+#[test]
+fn migrates_mockery_union_conversion() {
+    // Pun always converts, so `true` needs no pun.toml line and `false` is the one it can't do.
+    let run = |value: bool| {
+        let neon = format!(
+            "includes:\n    - vendor/phpstan/phpstan-mockery/extension.neon\nparameters:\n    level: 5\n    mockery:\n        convertUnionToIntersectionType: {value}\n"
+        );
+        let d = project(
+            &neon,
+            // phpstan-mockery 2.0.0's extension.neon, its parameters only
+            &[(
+                "vendor/phpstan/phpstan-mockery/extension.neon",
+                "parameters:\n    mockery:\n        convertUnionToIntersectionType: true\nparametersSchema:\n    mockery: structure([\n        convertUnionToIntersectionType: bool()\n    ])\n",
+            )],
+        );
+        from_phpstan(&d, &d.join("phpstan.neon"))
+            .unwrap()
+            .unsupported
+    };
+    assert!(run(true).is_empty(), "{:?}", run(true));
+    assert_eq!(
+        run(false),
+        [(
+            "parameter mockery.convertUnionToIntersectionType".to_string(),
+            "Pun's mockery extension always reads `MockInterface|Foo` as `MockInterface&Foo`"
+                .to_string()
+        )]
     );
 }
 
@@ -792,4 +868,163 @@ services:
     let p = from_phpstan(&d, &d.join("phpstan.neon")).unwrap();
     assert_eq!((p.php_version, p.unsupported), (None, vec![]));
     std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn carries_disallowed_calls_lists_into_rule_options() {
+    use pun_phpstan::Value as V;
+    let ext = "vendor/spaze/phpstan-disallowed-calls";
+    let neon = format!(
+        "includes:
+    - {ext}/extension.neon
+    - {ext}/disallowed-dangerous-calls.neon
+parameters:
+    level: 0
+    filesRootDir: %currentWorkingDirectory%/app
+    disallowedFunctionCalls:
+        -
+            function: 'var_dump()'
+            allowIn: ['Legacy/*', '*/tests/*']
+            errorIdentifier: no.dump
+        -
+            function: 'Foo\\bar()'
+            definedIn: 'lib/*.php'
+            allowParamsAnywhere:
+                2: 1
+    ignoreErrors:
+        - identifier: no.dump
+          path: app/Models/User.php
+"
+    );
+    let d = project(
+        &neon,
+        &[
+            (
+                &format!("{ext}/extension.neon"),
+                include_str!("../../../pun-analyse/tests/fixtures/disallowed/extension.neon"),
+            ),
+            (
+                &format!("{ext}/disallowed-dangerous-calls.neon"),
+                include_str!(
+                    "../../../pun-analyse/tests/fixtures/disallowed/config/bundled-dangerous.neon"
+                ),
+            ),
+        ],
+    );
+    let p = from_phpstan(&d, &d.join("phpstan.neon")).unwrap();
+    assert!(p.extensions.contains("spaze/phpstan-disallowed-calls"));
+    // filesRootDir is folded into the paths, so it is no unsupported parameter
+    assert!(p.unsupported.is_empty(), "{:?}", p.unsupported);
+    let mut parts = Parts::default();
+    compose(&d, &mut parts, &p).unwrap();
+    let text = parts.render();
+    assert!(text.contains("disallowed-calls = \"on\""), "{text}");
+    let cfg = crate::from_toml(&d, &text).unwrap();
+    let rule = (cfg.analyse.rules.iter())
+        .find(|r| r.id == "analyse/disallowed/function")
+        .unwrap();
+    let calls = rule.options["calls"].as_array().unwrap();
+    // the dangerous config's 20 entries, then the project's own
+    assert_eq!(calls.len(), 22, "{text}");
+    assert_eq!(calls[0]["function"], "apache_setenv()");
+    assert_eq!(
+        calls[20],
+        serde_json::json!({
+            "function": "var_dump()",
+            "allow-in": ["app/Legacy/*", "*/tests/*"],
+            "error-identifier": "no.dump",
+        })
+    );
+    assert_eq!(
+        calls[21],
+        serde_json::json!({
+            "function": "Foo\\bar()",
+            "defined-in": "app/lib/*.php",
+            "allow-params-anywhere": {"2": 1},
+        })
+    );
+    let ignore = &cfg.analyse.ignore[0];
+    assert_eq!(ignore.rule.as_deref(), Some("analyse/disallowed/function"));
+    assert_eq!(ignore.identifier.as_deref(), Some("no.dump"));
+    // back to PHPStan's camelCase keys for the rules
+    let parameters = cfg.analyse.parameters(&d);
+    let calls = parameters
+        .get_str("disallowedFunctionCalls")
+        .and_then(V::as_array)
+        .unwrap();
+    let own = calls.values().nth(20).and_then(V::as_array).unwrap();
+    assert_eq!(own.get_str("errorIdentifier"), Some(&V::str("no.dump")));
+    let params = (calls.values().last().and_then(V::as_array))
+        .and_then(|e| e.get_str("allowParamsAnywhere"))
+        .and_then(V::as_array)
+        .unwrap();
+    assert_eq!(params.get_str("2"), Some(&V::Int(1)));
+    assert_eq!(
+        own.get_str("allowIn")
+            .and_then(V::as_array)
+            .map(pun_phpstan::Array::len),
+        Some(2)
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// An include Pun's PHP reader can't run is named with the reason and skipped once, not also as the project's own
+/// config; a PHP baseline is emptied on purpose and only gets the baseline note.
+#[test]
+fn names_and_skips_a_php_include_it_cant_read() {
+    let d = project(
+        "includes:\n    - bad.php\n    - phpstan-baseline.php\nparameters:\n    level: 5\n",
+        &[
+            (
+                "bad.php",
+                "<?php\n\nreturn ['parameters' => ['level' => dirname(__DIR__)]];\n",
+            ),
+            (
+                "phpstan-baseline.php",
+                "<?php\n\nreturn ['parameters' => ['ignoreErrors' => []]];\n",
+            ),
+        ],
+    );
+    let p = from_phpstan(&d, &d.join("phpstan.neon")).unwrap();
+    assert_eq!(p.level, 5);
+    assert_eq!(p.baselines, ["phpstan-baseline.php"]);
+    assert_eq!(
+        p.unsupported,
+        [(
+            "bad.php".to_string(),
+            "a PHP config Pun can't read (unexpected \"dirname(__DIR__)]];\\n\" on line 3); its parameters are not migrated".to_string()
+        )]
+    );
+}
+
+/// A parameter only the skipped PHP include defines can't resolve: the error names the skipped file.
+#[test]
+fn a_missing_parameter_names_the_skipped_php_include() {
+    let d = project(
+        "includes:\n    - dirs.php\nparametersSchema:\n    supportDir: string()\nparameters:\n    level: 5\n    scanDirectories:\n        - %supportDir%\n",
+        &[(
+            "dirs.php",
+            "<?php\n\nreturn ['parameters' => ['supportDir' => dirname(__DIR__).'/support']];\n",
+        )],
+    );
+    let e = from_phpstan(&d, &d.join("phpstan.neon"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        e,
+        "Missing parameter 'supportDir'. Pun skipped dirs.php (unexpected \"dirname(__DIR__).'/s\" on line 3), a PHP config it can't read."
+    );
+}
+
+/// A package include whose path holds a quote is written to the defaults config as NEON, not cut at the quote.
+#[test]
+fn reads_a_package_include_with_a_quote_in_its_path() {
+    let d = project(
+        "includes:\n    - \"vendor/acme/team's/extension.neon\"\nparameters:\n    level: 5\n",
+        &[(
+            "vendor/acme/team's/extension.neon",
+            "parameters:\n    level: 5\n",
+        )],
+    );
+    assert_eq!(from_phpstan(&d, &d.join("phpstan.neon")).unwrap().level, 5);
 }

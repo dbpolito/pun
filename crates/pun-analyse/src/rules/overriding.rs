@@ -1391,7 +1391,13 @@ fn method_signature<'a>(
                         t
                     }
                 };
-                let (docs, ret) = declared::reflected_phpdoc_signature(c, f, owner, &facts.name);
+                // a trait's abstract method is resolved in the class implementing it, with the trait's templates as
+                // the class's `@use` gives them
+                let (docs, ret) = (declaring.kind.is_trait()
+                    && matches!(implementing, Class::User(t) if t.name == declaring.name))
+                .then(|| declared::trait_phpdoc_signature(c, f, declaring, k))
+                .flatten()
+                .unwrap_or_else(|| declared::reflected_phpdoc_signature(c, f, owner, &facts.name));
                 let docs: Vec<Option<Type>> = f
                     .parameters
                     .iter()
@@ -1415,9 +1421,13 @@ fn method_signature<'a>(
             }
             Found::Builtin { .. } => (Vec::new(), None),
         };
-        let returned = decide_type(
-            method.ret.clone(),
-            own_return.as_ref().map(Type::resolve_to_bounds),
+        // PhpDocsResolver::transformStaticType() moves `static` in the method's own types to the class too
+        let returned = transform_static(
+            &decide_type(
+                method.ret.clone(),
+                own_return.as_ref().map(Type::resolve_to_bounds),
+            ),
+            k,
         );
         let original_parent = decide_type(
             facts.ret.clone(),
@@ -1449,7 +1459,10 @@ fn method_signature<'a>(
             own_params.iter().zip(&facts.params).enumerate()
         {
             let parent_doc = parent_docs.get(i).cloned().flatten();
-            let own = decide_type(native.clone(), phpdoc.as_ref().map(Type::resolve_to_bounds));
+            let own = transform_static(
+                &decide_type(native.clone(), phpdoc.as_ref().map(Type::resolve_to_bounds)),
+                k,
+            );
             let original_parent = decide_type(
                 parent_param.native.clone(),
                 parent_doc.as_ref().map(Type::resolve_to_bounds),

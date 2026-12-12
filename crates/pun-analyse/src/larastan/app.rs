@@ -64,7 +64,7 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn load(root: &Path) -> App {
-        let framework = root.join("vendor/laravel/framework");
+        let framework = super::testbench::vendor(root).join("laravel/framework");
         let env = dot_env(root);
         let auth = auth_config(root, &framework, &env);
         let mut app = App {
@@ -89,6 +89,18 @@ impl App {
                 app.container
                     .insert(class.to_ascii_lowercase(), concrete.clone());
             }
+        }
+        // Larastan asks the booted container, which also holds the framework providers' string bindings
+        // (`$this->app->singleton('db.transactions', fn () => new DatabaseTransactionsManager)`).
+        for (key, concrete) in framework_bindings(root) {
+            app.container
+                .entry(key.to_ascii_lowercase())
+                .or_insert(concrete);
+        }
+        for (key, concrete) in bootstrap_bindings(root) {
+            app.container
+                .entry(key.to_ascii_lowercase())
+                .or_insert(concrete);
         }
         app
     }
@@ -125,6 +137,26 @@ impl App {
                 let object = TAtomic::Object(TObject::Named(TNamedObject::new(concrete)));
                 k.mixins
                     .push(TypeMetadata::new(TUnion::from_atomic(object), k.span));
+            }
+        }
+        // AuthsMethodsExtension: the auth contracts have the methods of the auth models, first model first
+        let models: Vec<_> = (self.auth_models(None).iter())
+            .filter_map(|model| Some(metadata.get_class_like(model.as_bytes())?.original_name))
+            .collect();
+        for contract in [
+            "Illuminate\\Contracts\\Auth\\Authenticatable",
+            "Illuminate\\Contracts\\Auth\\CanResetPassword",
+            "Illuminate\\Contracts\\Auth\\Access\\Authorizable",
+        ] {
+            let Some(key) = metadata.get_class_like(contract.as_bytes()).map(|k| k.name) else {
+                continue;
+            };
+            if let Some(k) = metadata.class_likes.get_mut(&key) {
+                for model in &models {
+                    let object = TAtomic::Object(TObject::Named(TNamedObject::new(*model)));
+                    k.mixins
+                        .push(TypeMetadata::new(TUnion::from_atomic(object), k.span));
+                }
             }
         }
     }
@@ -242,6 +274,107 @@ fn core_aliases(path: &Path) -> Vec<(String, Vec<String>)> {
     find.found
 }
 
+/// The string bindings of the framework's service providers, each with the class its closure instantiates.
+pub(crate) fn framework_bindings(root: &Path) -> Vec<(String, String)> {
+    let framework = super::testbench::vendor(root).join("laravel/framework/src/Illuminate");
+    crate::php_files(&framework, &["php".to_string()])
+        .iter()
+        .filter(|path| path.to_string_lossy().ends_with("ServiceProvider.php"))
+        .flat_map(|path| provider_bindings(path, false))
+        .collect()
+}
+
+/// The class bindings of booting: the discovered packages' providers, which register after bootstrap/app.php and so
+/// replace its bindings, then ApplicationBuilder::withExceptions()'s handler when bootstrap/app.php calls it.
+pub(crate) fn bootstrap_bindings(root: &Path) -> Vec<(String, String)> {
+    let mut bindings = package_bindings(root);
+    if std::fs::read_to_string(root.join("bootstrap/app.php"))
+        .is_ok_and(|app| app.contains("->withExceptions("))
+    {
+        bindings.push((
+            "Illuminate\\Contracts\\Debug\\ExceptionHandler".to_string(),
+            "Illuminate\\Foundation\\Exceptions\\Handler".to_string(),
+        ));
+    }
+    bindings
+}
+
+/// The bindings of the discovered packages' providers (Collision's `singleton(ExceptionHandler::class, fn () => new
+/// ExceptionHandler(...))`), with a class constant or a string as the abstract.
+fn package_bindings(root: &Path) -> Vec<(String, String)> {
+    (super::macros::discovered_providers(root).iter())
+        .flat_map(|path| provider_bindings(path, true))
+        .collect()
+}
+
+/// A provider's `bind()`, `singleton()` and `scoped()` calls whose abstract is a string and whose closure returns one
+/// `new` instance.
+fn provider_bindings(path: &Path, class_keys: bool) -> Vec<(String, String)> {
+    let Some(file) = read(path, FileType::Vendored).ok().flatten() else {
+        return Vec::new();
+    };
+    let arena = LocalArena::new();
+    let (program, names) = parse(&arena, &file);
+    struct Find<'n, 'arena> {
+        names: &'n ResolvedNames<'arena>,
+        class_keys: bool,
+        found: Vec<(String, String)>,
+    }
+    impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Find<'_, 'arena> {
+        fn walk_in_method_call(&mut self, call: &'ast MethodCall<'arena>, (): &mut ()) {
+            let ClassLikeMemberSelector::Identifier(method) = &call.method else {
+                return;
+            };
+            if ![&b"bind"[..], b"singleton", b"scoped"]
+                .iter()
+                .any(|m| method.value.eq_ignore_ascii_case(m))
+            {
+                return;
+            }
+            let [abstract_, concrete] = call.argument_list.arguments.as_slice() else {
+                return;
+            };
+            let key = match abstract_.value() {
+                Expression::Literal(Literal::String(LiteralString {
+                    value: Some(key), ..
+                })) => String::from_utf8_lossy(key).into_owned(),
+                e if self.class_keys => {
+                    let Some(key) = class_constant(self.names, e) else {
+                        return;
+                    };
+                    key
+                }
+                _ => return,
+            };
+            let returned = match concrete.value() {
+                Expression::Closure(c) => match c.body.statements.as_slice().last() {
+                    Some(Statement::Return(Return { value: Some(e), .. })) => *e,
+                    _ => return,
+                },
+                Expression::ArrowFunction(f) => f.expression,
+                _ => return,
+            };
+            if let Expression::Instantiation(Instantiation {
+                class: Expression::Identifier(id),
+                ..
+            }) = returned
+            {
+                self.found.push((
+                    key,
+                    String::from_utf8_lossy(self.names.get(&id.span())).into_owned(),
+                ));
+            }
+        }
+    }
+    let mut find = Find {
+        names: &names,
+        class_keys,
+        found: Vec::new(),
+    };
+    find.walk_program(program, &mut ());
+    find.found
+}
+
 fn class_constant(names: &ResolvedNames, e: &Expression) -> Option<String> {
     let Expression::Access(Access::ClassConstant(c)) = e else {
         return None;
@@ -261,11 +394,19 @@ fn class_constant(names: &ResolvedNames, e: &Expression) -> Option<String> {
     }
 }
 
+/// The app's `.env`, then the `env` of `testbench.yaml`, which Testbench sets afterwards in Laravel's immutable
+/// repository, so a variable the `.env` sets keeps its value.
 fn dot_env(root: &Path) -> HashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(root.join(".env")) else {
-        return HashMap::new();
-    };
-    text.lines()
+    let text = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
+    let mut env = env_lines(text.lines());
+    for (k, v) in env_lines(super::testbench::env(root).iter().map(String::as_str)) {
+        env.entry(k).or_insert(v);
+    }
+    env
+}
+
+fn env_lines<'a>(lines: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
+    lines
         .filter_map(|line| {
             let line = line.trim();
             let line = line.strip_prefix("export ").unwrap_or(line);

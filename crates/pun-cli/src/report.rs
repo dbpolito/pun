@@ -34,6 +34,9 @@ pub(crate) struct FileResult {
     pub(crate) problems: Vec<Problem>,
     pub(crate) source: String,
     pub(crate) warned: Vec<&'static str>,
+    /// The digest of the content the run left on disk (what it read, or what it wrote), when it checked the file
+    /// through: `pun format --watch` skips the events of that content.
+    pub(crate) settled: Option<crate::cache::Digest>,
 }
 
 impl FileResult {
@@ -49,6 +52,7 @@ impl FileResult {
             problems: vec![],
             source: String::new(),
             warned: vec![],
+            settled: None,
         }
     }
 
@@ -75,7 +79,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) elapsed: Duration,
     pub(crate) github: bool,
     pub(crate) concise: bool,
-    pub(crate) unmatched_baseline: usize,
+    /// Baseline entries (counts) no problem matched any more: the lint baseline's, the analyse baseline's.
+    pub(crate) unmatched_baseline: (usize, usize),
     /// `pun check`: the analysis's errors that belong to no file (`[[analyse.ignore]]` entries nothing matched).
     pub(crate) general: &'a [String],
 }
@@ -466,6 +471,7 @@ fn human(ctx: &Ctx, results: &[FileResult]) -> String {
         }));
         return out;
     }
+    out.push_str(&unmatched_note(&r, ctx));
     let c = counts(ctx, results);
     let fix_command = format!("pun {cmd} --fix");
     out.push_str(&r.summary(&Summary {
@@ -653,9 +659,7 @@ fn check_human(ctx: &Ctx, results: &[FileResult]) -> String {
     {
         out.push_str(&fixer_error(&r, f));
     }
-    if ctx.unmatched_baseline > 0 {
-        out.push_str(&crate::analyse::baseline_note(&r, ctx.unmatched_baseline));
-    }
+    out.push_str(&unmatched_note(&r, ctx));
     let c = counts(ctx, results);
     out.push_str(&r.check_summary(&Summary {
         errors: c.errors,
@@ -667,6 +671,14 @@ fn check_human(ctx: &Ctx, results: &[FileResult]) -> String {
         elapsed: ctx.elapsed,
     }));
     out
+}
+
+/// The note for baseline entries no problem matched any more, if any.
+fn unmatched_note(r: &Renderer, ctx: &Ctx) -> String {
+    match ctx.unmatched_baseline {
+        (0, 0) => String::new(),
+        (lint, analyse) => crate::analyse::baseline_note(r, lint, analyse),
+    }
 }
 
 fn syntax_error(f: &FileResult) -> (Problem, String, LineIndex) {
@@ -694,15 +706,25 @@ fn syntax_error(f: &FileResult) -> (Problem, String, LineIndex) {
 }
 
 fn fixer_error(r: &Renderer, f: &FileResult) -> String {
+    let message = console::lossy(&f.message);
     r.run_error(&RunError {
         path: Some(f.rel.clone().into()),
         line: None,
-        message: console::lossy(&f.message),
-        hint: Some(
-            "a rule failed on this file; please report it at https://github.com/shipfastlabs/pun/issues"
-                .into(),
-        ),
+        hint: Some(required_configuration(&message).map_or_else(
+            || "a rule failed on this file; please report it at https://github.com/shipfastlabs/pun/issues".into(),
+            |rule| format!("give `{rule}` its options in pun.toml"),
+        )),
+        message,
     })
+}
+
+/// The Pun rule a PHP-CS-Fixer `RequiredFixerConfigurationException` names (`[header_comment] Configuration is
+/// required.`): the fixer is on without options, a config mistake rather than a fixer bug.
+fn required_configuration(message: &str) -> Option<String> {
+    let fixer = message
+        .strip_prefix('[')?
+        .strip_suffix("] Configuration is required.")?;
+    Some(pun_config::rule_of(fixer).unwrap_or(fixer).to_string())
 }
 
 #[expect(
@@ -811,6 +833,12 @@ fn agent(ctx: &Ctx, results: &[FileResult]) -> String {
     }
     if warnings > 0 {
         detail.push(count(warnings, "warning"));
+    }
+    let (lint, analyse) = ctx.unmatched_baseline;
+    if lint + analyse > 0 {
+        let n = lint + analyse;
+        let entries = if n == 1 { "entry" } else { "entries" };
+        detail.push(format!("{n} baseline {entries} no longer matched"));
     }
     let result = if errors > 0 || left > 0 || (fixed > 0 && ctx.dry_run) {
         "fail"

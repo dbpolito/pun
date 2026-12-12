@@ -287,7 +287,10 @@ fn matches_pint() {
             ),
             _ => format!(r#"Failed to read content from "{}"."#, fix.display()),
         };
-        assert!(want.stdout.starts_with("\n  "), "{}", want.stdout);
+        // Pint fails on the locked file whether or not it printed progress for another file first, and its box may
+        // wrap the path, so only the text before the path is checked.
+        let reason = message.split('"').next().unwrap();
+        assert!(want.stdout.contains(reason), "{}", want.stdout);
         assert_eq!(want.code, Some(1));
         assert_eq!(
             (got.stdout, err, got.code),
@@ -1073,7 +1076,7 @@ fn migrates_php_cs_fixer_config() {
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("pun.toml")).unwrap(),
-        "# Written by `pun migrate` from .php-cs-fixer.php.\n[files]\nexclude = [\"legacy\"]\n\n[format]\npreset = \"empty\"\nnot-name = [\"*.inc\"]\n\n[format.rules]\n\"strings/single-quote\" = true\n\n[lint.rules]\n\"style/no-alias-function\" = \"error\"\n"
+        "# Written by `pun migrate` from .php-cs-fixer.php.\n[files]\nexclude = [\"legacy\"]\n\n[format]\npreset = \"empty\"\nnot-name = [\"*.inc\"]\n\n[format.rules]\n\"strings/single-quote\" = true\n\n[lint.rules]\n\"style/no-alias-function\" = \"error\"\n\n[[lint.overrides]]\nfiles = [\"**/*.inc\"]\n\n[lint.overrides.rules]\n\"style/no-alias-function\" = \"off\"\n"
     );
     pun(&dir, &["format"]);
     let a = || std::fs::read_to_string(dir.join("app/A.php")).unwrap();
@@ -1100,10 +1103,13 @@ fn extension_list_says_why_each_is_on() {
         ],
     );
     // A locked package alone turns nothing on: pest is off, and the list says how to turn it on.
-    let want = r#"laravel  on   Laravel's rules and Larastan's analysis: on in pun.toml
-pest     off  Rules for Pest tests: pestphp/pest v4.1.0 is locked; turn it on with pest = "on" in [extensions]
-phpunit  off  Rules for PHPUnit tests: not in pun.toml
-carbon   off  Carbon's macros and DatePeriodBase in analyse: not in pun.toml
+    let want = r#"laravel           on   Laravel's rules and Larastan's analysis: on in pun.toml
+pest              off  Rules for Pest tests: pestphp/pest v4.1.0 is locked; turn it on with pest = "on" in [extensions]
+phpunit           off  Rules for PHPUnit tests: not in pun.toml
+carbon            off  Carbon's macros and DatePeriodBase in analyse: not in pun.toml
+mockery           off  phpstan-mockery's mock types in analyse: not in pun.toml
+disallowed-calls  off  The calls and uses your config forbids, in analyse: not in pun.toml
+type-coverage     off  Minimum shares of declared types, in analyse: not in pun.toml
 "#;
     assert_eq!(
         pun(&dir, &["extension", "list"]),
@@ -1128,6 +1134,9 @@ carbon   off  Carbon's macros and DatePeriodBase in analyse: not in pun.toml
                 ("pest", false, None),
                 ("phpunit", false, None),
                 ("carbon", false, None),
+                ("mockery", false, None),
+                ("disallowed-calls", false, None),
+                ("type-coverage", false, None),
             ],
             Some(0)
         )
@@ -1135,7 +1144,7 @@ carbon   off  Carbon's macros and DatePeriodBase in analyse: not in pun.toml
     std::fs::remove_file(dir.join("pun.toml")).unwrap();
     let (out, _, code) = pun(&dir, &["extension", "list"]);
     assert!(
-        out.starts_with("laravel  off ") && out.contains("\npest     off "),
+        out.starts_with("laravel           off ") && out.contains("\npest              off "),
         "{out}"
     );
     assert_eq!(code, Some(0));
@@ -1220,6 +1229,9 @@ laravel = "off"
 pest = "off"
 phpunit = "off"
 carbon = "off"
+mockery = "off"
+disallowed-calls = "off"
+type-coverage = "off"
 
 [format]
 preset = "empty"

@@ -1,6 +1,8 @@
 use mago_algebra::AlgebraThresholds;
+use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::metadata::class_like::ClassLikeMetadata;
 use mago_codex::ttype::combiner::CombinerOptions;
+use mago_codex::ttype::union::TUnion;
 use mago_php_version::PHPVersion;
 use mago_word::Word;
 use mago_word::WordSet;
@@ -21,6 +23,18 @@ pub const DEFAULT_LOOP_ASSIGNMENT_DEPTH_THRESHOLD: u8 = 1;
 
 /// Default duration before analysis of a source file is reported as slow.
 pub const DEFAULT_SLOW_FILE_WARNING_THRESHOLD_MS: u16 = 5_000;
+
+/// A PHPDoc union resolver (see [`Settings::phpdoc_union_resolver`]), compared by address.
+#[derive(Debug, Clone, Copy)]
+pub struct PhpDocUnionResolver(pub fn(&CodebaseMetadata, &TUnion) -> Option<TUnion>);
+
+impl PartialEq for PhpDocUnionResolver {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for PhpDocUnionResolver {}
 
 /// Configuration settings that control the behavior of the Mago analyzer.
 ///
@@ -57,6 +71,10 @@ pub struct Settings {
     /// context): a trait method's untyped parameter takes the PHPDoc type of the method it overrides in that class.
     pub trait_context_class: Option<Word>,
 
+    /// A PHPStan TypeNodeResolverExtension for an inline `@var` whose PHPDoc type is a union of exactly two members:
+    /// it gets the resolved union, before population, and returns the type to use instead.
+    pub phpdoc_union_resolver: Option<PhpDocUnionResolver>,
+
     /// Bind `$this`/`static` of a method found on a named `@mixin` to the receiver carrying the tag (Larastan's
     /// forwarding extensions), not to the mixin object as MixinMethodsClassReflectionExtension does. Defaults to
     /// `true`.
@@ -65,6 +83,11 @@ pub struct Settings {
     /// PHPStan's bleeding-edge `featureToggles.unresolvedTemplateArguments`: the pass of the two-pass walk of
     /// function-like bodies (see [`crate::template_arguments`]). Defaults to `Off`.
     pub template_arguments: crate::template_arguments::TemplateArgumentMode,
+
+    /// PHPStan's bleeding-edge `featureToggles.staticVariablesFromUsages` (StaticVariableInference): the variables
+    /// of a `static` statement take the types their usages give them, starting from their default or `null`. Off,
+    /// they are `mixed`. Defaults to `false`.
+    pub static_variables_from_usages: bool,
 
     /// Find and report expressions whose results are not used (e.g., `$a + $b;`). Defaults to `false`.
     pub find_unused_expressions: bool,
@@ -472,8 +495,10 @@ impl Settings {
             track_variable_flow: false,
             pollute_scope_with_block: true,
             trait_context_class: None,
+            phpdoc_union_resolver: None,
             mixin_receiver_binding: true,
             template_arguments: crate::template_arguments::TemplateArgumentMode::Off,
+            static_variables_from_usages: false,
             find_unused_expressions: true,
             find_unused_definitions: true,
             find_overly_wide_return_types: false,

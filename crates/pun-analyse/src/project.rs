@@ -55,6 +55,7 @@ bitflags::bitflags! {
         const REPORT_WRONG_PHP_DOC_TYPE_IN_VAR_TAG = 1 << 38;
         const REPORT_MAYBES_IN_METHOD_SIGNATURES = 1 << 39;
         const REPORT_STATIC_METHOD_SIGNATURES = 1 << 40;
+        const STATIC_VARIABLES_FROM_USAGES = 1 << 41;
     }
 }
 
@@ -83,9 +84,18 @@ pub struct Project {
     pub relative_path: RelativePath,
     pub larastan: Option<crate::Larastan>,
     pub carbon: Option<crate::Carbon>,
+    pub mockery: Option<crate::Mockery>,
+    /// tomasvotruba/type-coverage's `type_coverage` parameters, `None` when no type-coverage rule runs (also when
+    /// only some of the configured paths are analysed: ScopeConfigurationResolver::areFullPathsAnalysed).
+    pub type_coverage: Option<crate::TypeCoverage>,
     pub type_aliases: Vec<(String, String)>,
     pub stubs: Vec<PathBuf>,
     pub reported: Option<Reported>,
+    /// The identifiers an enabled extension's config entries give its errors (disallowed-calls' `errorIdentifier`):
+    /// kept although no rule claims them, as an extension's errors without an identifier are.
+    pub extension_identifiers: std::collections::HashSet<String>,
+    /// phpstan-disallowed-calls' parameters (`analyse/disallowed/*`).
+    pub disallowed: crate::Disallowed,
     pub method_rules: MethodRules,
 }
 
@@ -340,15 +350,24 @@ impl Project {
             }
         }
         // PHPStan runs the bootstrap files, so their symbols exist; Pun reads them like the scanned files
-        for name in ["scanFiles", "bootstrapFiles"] {
-            scanned.extend(strings(params, name).into_iter().map(PathBuf::from));
-        }
+        scanned.extend(strings(params, "scanFiles").into_iter().map(PathBuf::from));
+        scanned.extend(bootstrap_files(
+            root,
+            strings(params, "bootstrapFiles")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        ));
+        // fileFinderScan leaves the analyseAndScan excludes out of scanDirectories. Composer's autoloaded files, the
+        // bootstrap files and scanFiles are not walked, so they keep their symbols whatever excludePaths says.
         for dir in strings(params, "scanDirectories") {
-            scanned.extend(php_files(Path::new(dir), &extensions));
+            scanned.extend(
+                (php_files(Path::new(dir), &extensions).into_iter())
+                    .filter(|f| !both.is_excluded(&display(f))),
+            );
         }
         let (composer, autoloaded) = composer_files(root, &extensions);
         scanned.extend(composer);
-        scanned.retain(|f| !both.is_excluded(&display(f)));
         let php_version = params
             .get_str("phpVersion")
             .and_then(|v| match v {
@@ -511,6 +530,10 @@ impl Project {
             toggle("unresolvedTemplateArguments"),
         );
         options.set(
+            ProjectOptions::STATIC_VARIABLES_FROM_USAGES,
+            toggle("staticVariablesFromUsages"),
+        );
+        options.set(
             ProjectOptions::CHECK_UNINITIALIZED_PROPERTIES,
             flag("checkUninitializedProperties"),
         );
@@ -586,6 +609,8 @@ impl Project {
             relative_path: RelativePath::of(&paths),
             larastan: crate::Larastan::from_params(root, params),
             carbon: crate::Carbon::from_params(root, params),
+            mockery: crate::Mockery::from_params(params),
+            type_coverage: crate::TypeCoverage::from_params(params),
             type_aliases: params
                 .get_str("typeAliases")
                 .and_then(Value::as_array)
@@ -600,18 +625,25 @@ impl Project {
                 .map(PathBuf::from)
                 .collect(),
             reported: None,
+            extension_identifiers: std::collections::HashSet::new(),
+            disallowed: crate::Disallowed::from_params(params, &root.to_string_lossy()),
             method_rules: MethodRules::default(),
         };
+        project.extension_identifiers = project.disallowed.identifiers();
         let stubs: Vec<_> = (project.extensions())
             .flat_map(|e| e.stub_files(root))
             .collect();
         project.stubs.extend(stubs);
+        if project.mockery.is_some() {
+            project.scanned.push(crate::Mockery::scan_files(root));
+        }
         project
     }
 
     pub(crate) fn extensions(&self) -> impl Iterator<Item = &dyn AnalyseExtension> + Clone {
         (self.larastan.iter().map(|l| l as &dyn AnalyseExtension))
             .chain(self.carbon.iter().map(|c| c as &dyn AnalyseExtension))
+            .chain(self.mockery.iter().map(|m| m as &dyn AnalyseExtension))
     }
 
     pub fn new(analysed: Vec<PathBuf>, scanned: Vec<PathBuf>) -> Project {
@@ -662,6 +694,7 @@ impl Project {
         options.set(ProjectOptions::UNUSED_PARAMETERS, false);
         options.set(ProjectOptions::NEW_ON_NON_OBJECT, false);
         options.set(ProjectOptions::UNRESOLVED_TEMPLATE_ARGUMENTS, false);
+        options.set(ProjectOptions::STATIC_VARIABLES_FROM_USAGES, false);
         options.set(ProjectOptions::CHECK_UNINITIALIZED_PROPERTIES, false);
         options.set(ProjectOptions::CHECK_MISSING_CALLABLE_SIGNATURE, false);
         options.set(ProjectOptions::DEPRECATION_RULES, false);
@@ -691,9 +724,13 @@ impl Project {
             too_wide: TooWide::default(),
             larastan: None,
             carbon: None,
+            mockery: None,
+            type_coverage: None,
             type_aliases: Vec::new(),
             stubs: Vec::new(),
             reported: None,
+            extension_identifiers: std::collections::HashSet::new(),
+            disallowed: crate::Disallowed::default(),
             method_rules: MethodRules::default(),
         }
     }
@@ -772,7 +809,12 @@ fn composer_files(root: &Path, extensions: &[String]) -> (Vec<PathBuf>, Vec<Auto
             ),
             Source::Psr0(d) => (Vec::new(), by_class(&d, b"", true, extensions)),
             Source::Classmap(p) if p.is_dir() => (php_files(&p, extensions), Vec::new()),
-            Source::Classmap(p) | Source::File(p) => (vec![p], Vec::new()),
+            Source::File(p) => {
+                let mut files = vec![p];
+                required_files(root, 0, &mut files);
+                (files, Vec::new())
+            }
+            Source::Classmap(p) => (vec![p], Vec::new()),
         })
         .collect();
     let mut out = Vec::new();
@@ -788,6 +830,120 @@ fn composer_files(root: &Path, extensions: &[String]) -> (Vec<PathBuf>, Vec<Auto
         }
     }
     (out, autoloaded)
+}
+
+/// PHPStan runs its bootstrap files, so the files they `require` or `include` define their symbols too.
+fn bootstrap_files(root: &Path, bootstrap: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for file in bootstrap {
+        if files.contains(&file) {
+            continue;
+        }
+        files.push(file);
+        required_files(root, files.len() - 1, &mut files);
+    }
+    files
+}
+
+/// Composer's `files` autoloads run when PHPStan boots, so a file one of them `require`s or `include`s defines its
+/// functions too. Follows the paths PHP resolves without running anything: a lone string literal
+/// (`'lib/helpers.php'`, looked up in the project root and then the file's directory), `__DIR__ . '/functions.php'`,
+/// and `__DIR__ . "/{$file}"` for each `.php` string literal in the file, as pest-plugin-laravel's Autoload.php
+/// requires a literal list of files in a loop. `files[at]` is the file read; each file it loads is appended and
+/// followed in turn.
+fn required_files(root: &Path, at: usize, files: &mut Vec<PathBuf>) {
+    use pun_tokens::kind::Kind::{
+        T_COMMENT, T_CONSTANT_ENCAPSED_STRING, T_CURLY_OPEN, T_DIR, T_DOC_COMMENT,
+        T_ENCAPSED_AND_WHITESPACE, T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE,
+        T_VARIABLE, T_WHITESPACE,
+    };
+    let path = files[at].clone();
+    let (Ok(code), Some(dir)) = (std::fs::read(&path), path.parent()) else {
+        return;
+    };
+    let tokens: Vec<_> = (pun_tokens::tokenize(&code).into_iter())
+        .filter(|t| !matches!(t.kind, Some(T_WHITESPACE | T_COMMENT | T_DOC_COMMENT)))
+        .collect();
+    let literal = |t: &pun_tokens::RawToken| -> Option<String> {
+        let text = std::str::from_utf8(t.text).ok()?;
+        let inner = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\''));
+        let inner = inner.or_else(|| text.strip_prefix('"').and_then(|t| t.strip_suffix('"')));
+        (t.kind == Some(T_CONSTANT_ENCAPSED_STRING))
+            .then_some(inner?)
+            .filter(|s| !s.contains(['\\', '$']))
+            .map(str::to_owned)
+    };
+    let names: Vec<String> = (tokens.iter().filter_map(literal))
+        .filter(|s| s.ends_with(".php"))
+        .collect();
+    let mut found = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if !matches!(
+            token.kind,
+            Some(T_REQUIRE | T_REQUIRE_ONCE | T_INCLUDE | T_INCLUDE_ONCE)
+        ) {
+            continue;
+        }
+        let mut rest = tokens[i + 1..]
+            .iter()
+            .skip_while(|t| t.kind.is_none() && t.text == b"(");
+        // `require 'lib/helpers.php';`: PHP looks for a relative path in the include path, `.`, and then in the
+        // including file's directory
+        let mut alone = rest.clone();
+        if let Some(path) = alone.next().and_then(literal)
+            && alone
+                .next()
+                .is_some_and(|t| t.kind.is_none() && matches!(t.text, b";" | b")"))
+        {
+            let path = Path::new(&path);
+            found.extend(
+                [root.join(path), dir.join(path)]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .map(|p| p.display().to_string()),
+            );
+            continue;
+        }
+        if rest.next().is_none_or(|t| t.kind != Some(T_DIR))
+            || rest.next().is_none_or(|t| t.text != b".")
+        {
+            continue;
+        }
+        let Some(next) = rest.next() else { continue };
+        if let Some(tail) = literal(next) {
+            found.push(format!("{}{tail}", dir.display()));
+            continue;
+        }
+        if next.text != b"\"" {
+            continue;
+        }
+        // `"<before>{$file}<after>"` or `"<before>$file<after>"`
+        let (mut before, mut after, mut variables) = (String::new(), String::new(), 0);
+        for t in rest.by_ref().take_while(|t| t.text != b"\"") {
+            match t.kind {
+                Some(T_ENCAPSED_AND_WHITESPACE) if variables == 0 => {
+                    before.push_str(&String::from_utf8_lossy(t.text));
+                }
+                Some(T_ENCAPSED_AND_WHITESPACE) => after.push_str(&String::from_utf8_lossy(t.text)),
+                Some(T_VARIABLE) => variables += 1,
+                Some(T_CURLY_OPEN) | None if matches!(t.text, b"{" | b"}") => {}
+                _ => variables = 2,
+            }
+        }
+        if variables == 1 {
+            found.extend(
+                names
+                    .iter()
+                    .map(|name| format!("{}{before}{name}{after}", dir.display())),
+            );
+        }
+    }
+    for file in found.into_iter().map(PathBuf::from) {
+        if file.is_file() && !files.contains(&file) {
+            files.push(file);
+            required_files(root, files.len() - 1, files);
+        }
+    }
 }
 
 fn by_class(dir: &Path, prefix: &[u8], psr0: bool, extensions: &[String]) -> Vec<Autoloaded> {

@@ -7,6 +7,7 @@ use mago_codex::ttype::atomic::object::named::TNamedObject;
 use mago_codex::ttype::atomic::scalar::TScalar;
 use mago_codex::ttype::get_mixed;
 use mago_codex::ttype::template::TemplateResult;
+use mago_codex::ttype::union::NeverKind;
 use mago_codex::ttype::union::TUnion;
 use mago_codex::ttype::wrap_atomic;
 use mago_word::WordMap;
@@ -37,7 +38,7 @@ where
     A: Arena,
 {
     let in_body = block_context.scope.get_function_like().is_some();
-    let declared = fetch_declared_invocation_return_type(context, invocation, template_result, parameters, in_body);
+    let mut declared = fetch_declared_invocation_return_type(context, invocation, template_result, parameters, in_body);
     // PHPStan resolves forwarding as a value rewrite after reading the builtin's mixed acceptor.
     // Mago's prelude instead expresses that rewrite as a generic return; it must not become an exit edge.
     let forwarded = matches!(
@@ -46,6 +47,18 @@ where
             if name.as_bytes().eq_ignore_ascii_case(b"call_user_func")
                 || name.as_bytes().eq_ignore_ascii_case(b"call_user_func_array")
     );
+    // Likewise PHPStan's built-in signatures (functionMap.php) are not generic where Mago's prelude is: `array_rand([])`,
+    // `max([])` or `array_reduce([], ...)` resolve the prelude's template to the empty array's explicit never. A built-in
+    // not declared `never` keeps that bottom implicit, so neither the call nor its statement becomes an exit edge. A
+    // nonaccepting never (`call_user_func(fn () => exit())`) comes from the callback, not from an empty array.
+    if declared.never_kind() == Some(NeverKind::Explicit)
+        && invocation.target.get_function_like_metadata().is_some_and(|metadata| {
+            metadata.flags.is_built_in()
+                && !metadata.return_type_metadata.as_ref().is_some_and(|declared| declared.type_union.is_explicit_never())
+        })
+    {
+        declared.set_never_kind(NeverKind::Implicit);
+    }
     let always_terminates = declared.is_explicit_never() && !forwarded;
     // Forwarding uses the callback's scope-aware acceptor too, not its inaccessible generic R bound.
     let declared = if forwarded
@@ -62,7 +75,9 @@ where
         None => None,
     };
     let artifacts = priced.as_ref().unwrap_or(artifacts);
-    let ty = fetch_invocation_provider_return_type(context, block_context, artifacts, invocation).unwrap_or(declared);
+    let ty = fetch_invocation_provider_return_type(context, block_context, artifacts, invocation)
+        .map(|return_type| return_type.with_from_docblock(parameters.values().any(TUnion::from_docblock)))
+        .unwrap_or(declared);
     Ok(InvocationReturnType { ty, always_terminates })
 }
 
@@ -181,9 +196,43 @@ where
                 && !docblock_return.type_union.has_iterable()
                 && !docblock_return.type_union.has_mixed()))
     {
-        Some(native_return.type_union.clone())
+        (Some(native_return.type_union.clone()), true)
     } else {
-        invocation.target.get_return_type().cloned()
+        (invocation.target.get_return_type().cloned(), false)
+    };
+    let (target_return_type, uses_native_return) = target_return_type;
+
+    let from_docblock = match invocation.target.get_function_like_metadata() {
+        Some(metadata) => match metadata.return_type_metadata.as_ref() {
+            Some(return_metadata) if return_metadata.type_union.types.iter().any(TAtomic::is_conditional) => {
+                parameters.values().any(TUnion::from_docblock)
+            }
+            Some(return_metadata) => {
+                return_metadata.from_docblock
+                    && metadata.flags.is_user_defined()
+                    && !uses_native_return
+                    && metadata
+                        .return_type_declaration_metadata
+                        .as_ref()
+                        .is_none_or(|native| native.type_union != return_metadata.type_union)
+            }
+            None => false,
+        },
+        None => false,
+    };
+
+    // CalledOnTypeUnresolvedMethodPrototypeReflection: a method returning `$this` returns its `@phpstan-this-out`
+    // type, as `LengthAwarePaginator::through()` does
+    let this_out = invocation
+        .target
+        .get_function_like_metadata()
+        .and_then(|metadata| metadata.method_metadata.as_ref())
+        .and_then(|method| method.this_out_type.as_ref());
+    let target_return_type = match (target_return_type, this_out) {
+        (Some(return_type), Some(this_out)) if return_type.types.len() == 1 && return_type.types[0].is_this() => {
+            Some(this_out.type_union.clone())
+        }
+        (return_type, _) => return_type,
     };
 
     let mut resulting_type = if let Some(return_type) = target_return_type {
@@ -192,7 +241,8 @@ where
         } else {
             return_type
         };
-        let generalized = generalize_template_arguments(context, &return_type, template_result);
+        let sites = in_body && context.settings.template_arguments.is_on();
+        let generalized = generalize_template_arguments(context, &return_type, template_result, sites);
         let template_result = generalized.as_ref().unwrap_or(template_result);
         let resolved = resolve_invocation_type(context, invocation, template_result, parameters, return_type);
         // a value read out of an object whose arguments are open is derived, see unwrap_bare()
@@ -213,7 +263,7 @@ where
         resulting_type.set_by_reference(true);
     }
 
-    resulting_type
+    resulting_type.with_from_docblock(from_docblock)
 }
 
 /// ResolvedFunctionVariantWithOriginal::getReturnTypeWithUnresolvedTemplateArguments() under the bleeding-edge
@@ -409,16 +459,19 @@ fn template_argument_sites<A: Arena>(
 }
 
 /// PHPStan's ResolvedFunctionVariantWithOriginal::resolveResolvableTemplateTypes(): a function or method template
-/// whose return type references it in a position that is not covariant (an invariant class template's argument, as
-/// in `static<TValue, TCombineValue>`) resolves to TemplateTypeHelper::generalizeInferredTemplateType() of its
-/// inferred type: a constant value generalized unless the template's bound is scalar, any scalar for an `array-key`
-/// bound. `Collection::combine([1])` is `Collection<TValue, int>`; `wrap(1)` returning `list<T>` stays `list<1>`.
+/// that the return type references inside a generic object (`Box<U>`, `static<TKey, TMapValue>`) resolves to
+/// TemplateTypeHelper::generalizeInferredTemplateType() of its inferred type: a constant value generalized unless the
+/// template's bound is scalar, any scalar for an `array-key` bound. `Collection::combine([1])` is
+/// `Collection<TValue, int>` and `Box<covariant T>::map(fn () => 5)` is `Box<int>`; `wrap(1)` returning `list<T>`
+/// stays `list<1>`. With template argument `sites` (a call in a body under the template argument toggle) only a
+/// reference in a position that is not covariant is generalized.
 /// ponytail: PHPStan 2.3's template argument frame can decide such an argument from the calling body; without a
 /// decision it is generalized, which is all this follows.
 fn generalize_template_arguments<A: Arena>(
     context: &Context<'_, '_, A>,
     return_type: &TUnion,
     template_result: &TemplateResult,
+    sites: bool,
 ) -> Option<TemplateResult> {
     use mago_codex::misc::GenericParent;
     use mago_codex::ttype::template::variance::Variance;
@@ -427,6 +480,7 @@ fn generalize_template_arguments<A: Arena>(
         codebase: &mago_codex::metadata::CodebaseMetadata,
         t: &TUnion,
         covariant: bool,
+        sites: bool,
         out: &mut Vec<(mago_word::Word, GenericParent)>,
     ) {
         for atomic in t.types.iter() {
@@ -440,18 +494,20 @@ fn generalize_template_arguments<A: Arena>(
                     let variances = codebase.get_class_like(n.name.as_bytes()).map(|k| k.template_variance.clone());
                     for (i, parameter) in n.type_parameters.iter().flat_map(|p| p.iter()).enumerate() {
                         let variance = variances.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(Variance::Invariant);
-                        walk(codebase, parameter, covariant && matches!(variance, Variance::Covariant), out);
+                        // outside template argument sites, any position in a generic object
+                        let covariant = sites && covariant && matches!(variance, Variance::Covariant);
+                        walk(codebase, parameter, covariant, sites, out);
                     }
                 }
                 TAtomic::Array(array) => {
                     let (key, value) = mago_codex::ttype::get_array_parameters(array, codebase);
-                    walk(codebase, &key, covariant, out);
-                    walk(codebase, &value, covariant, out);
+                    walk(codebase, &key, covariant, sites, out);
+                    walk(codebase, &value, covariant, sites, out);
                 }
                 // a conditional return type's branches are in the return's position
                 TAtomic::Conditional(conditional) => {
-                    walk(codebase, &conditional.then, covariant, out);
-                    walk(codebase, &conditional.otherwise, covariant, out);
+                    walk(codebase, &conditional.then, covariant, sites, out);
+                    walk(codebase, &conditional.otherwise, covariant, sites, out);
                 }
                 _ => {}
             }
@@ -516,7 +572,7 @@ fn generalize_template_arguments<A: Arena>(
         return None;
     }
     let mut found = Vec::new();
-    walk(context.codebase, return_type, true, &mut found);
+    walk(context.codebase, return_type, true, sites, &mut found);
     if found.is_empty() {
         return None;
     }

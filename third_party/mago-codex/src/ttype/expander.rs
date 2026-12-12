@@ -214,7 +214,7 @@ pub fn expand_class_constant_value(
 pub fn specialize_named_object_for_member_lookup(codebase: &CodebaseMetadata, object: &mut TNamedObject) {
     if object.type_parameters.is_none() && !object.is_static && !object.is_this {
         let metadata = codebase.get_class_like_by_name(object.name);
-        expand_or_fill_type_parameters(object, metadata, codebase, &TypeExpansionOptions::default());
+        expand_or_fill_type_parameters(object, metadata, codebase, &TypeExpansionOptions::default(), false);
     }
 }
 
@@ -253,6 +253,53 @@ pub fn collection_of(codebase: &CodebaseMetadata, named: &mut TNamedObject, opti
             Some(vec![key.cloned().unwrap_or_else(crate::ttype::get_int), model.clone()]),
         )))))
     })
+}
+
+/// `collection-of<[TKey, ]TModel>` that still holds a template, resolved as a call's return type is
+/// (`TypeUtils::resolveLateResolvableTypes($type, true)`): CollectionOfType::getResult() picks the collection class
+/// from the template's bound and keeps the template as the collection's model.
+pub fn collection_of_unresolvable(codebase: &CodebaseMetadata, named: &TNamedObject) -> Option<TUnion> {
+    let (key, model) = match named.type_parameters.as_deref()? {
+        [model] => (None, model),
+        [key, model] => (Some(key), model),
+        _ => return None,
+    };
+    if !model.has_template_types() && !key.is_some_and(TUnion::has_template_types) {
+        return None;
+    }
+    fn bounds(union: &TUnion, into: &mut Vec<TAtomic>) {
+        for atomic in union.types.iter() {
+            match atomic {
+                TAtomic::GenericParameter(parameter) => bounds(&parameter.constraint, into),
+                atomic => into.push(atomic.clone()),
+            }
+        }
+    }
+    let mut bound = Vec::new();
+    bounds(model, &mut bound);
+    let bound = TUnion::from_vec(bound);
+    let resolved = COLLECTION_OF_RESULT.get().and_then(|result| result(codebase, &bound, key)).unwrap_or_else(|| {
+        TUnion::from_atomic(TAtomic::Object(TObject::Named(TNamedObject::new_with_type_parameters(
+            mago_word::word("Illuminate\\Database\\Eloquent\\Collection"),
+            Some(vec![key.cloned().unwrap_or_else(crate::ttype::get_int), bound.clone()]),
+        ))))
+    });
+    let types = resolved
+        .types
+        .iter()
+        .map(|atomic| match atomic {
+            TAtomic::Object(TObject::Named(collection)) => {
+                let mut collection = collection.clone();
+                if let Some(last) = collection.type_parameters.as_mut().and_then(|parameters| parameters.last_mut()) {
+                    *last = model.clone();
+                }
+                TAtomic::Object(TObject::Named(collection))
+            }
+            atomic => atomic.clone(),
+        })
+        .collect();
+
+    Some(TUnion::from_vec(types))
 }
 
 /// Larastan's `builder-of<TModel[, TRelation]>` (BuilderOfType) and `relation-of<TModel, TRelation>` (RelationOfType),
@@ -541,6 +588,14 @@ pub(crate) fn expand_atomic(
                     expanded_types(expand_template_type(template_type, codebase, options), never_kind)
                 }
                 TDerived::Intersection(intersection) => expand_derived_intersection(intersection, codebase, options),
+                TDerived::IterableUnion(iterable_union) => {
+                    for member in iterable_union.get_members_mut() {
+                        expand_union(codebase, member, options);
+                    }
+                    expand_union(codebase, iterable_union.get_value_type_mut(), options);
+
+                    iterable_union.resolve(codebase)
+                }
             });
         }
         TAtomic::Iterable(iterable) => {
@@ -689,8 +744,7 @@ fn resolve_array_key(key: ArrayKey, codebase: &CodebaseMetadata, options: &TypeE
 
     // Try class constants first
     if let Some(constant) = class_like.constants.get(&constant_name)
-        && let Some(inferred) = &constant.inferred_type
-        && inferred.is_single()
+        && let Some(inferred) = constant.inferred_type.as_ref().filter(|inferred| inferred.is_single())
     {
         match inferred.get_single() {
             TAtomic::Scalar(TScalar::Integer(TInteger::Literal(i))) => {
@@ -722,6 +776,8 @@ fn resolve_array_key(key: ArrayKey, codebase: &CodebaseMetadata, options: &TypeE
     ArrayKey::ClassLikeConstant { class_like_name, constant_name }
 }
 
+const MAX_LATE_BOUND_DESCENDANTS: usize = 64;
+
 #[cold]
 fn expand_member_reference(
     class_like_name: Word,
@@ -733,6 +789,35 @@ fn expand_member_reference(
 ) {
     // The referenced value selects its own raw or declaration policy, independently of its caller.
     let options = &TypeExpansionOptions { preserve_initializer_object_identity: false, ..options.clone() };
+
+    if class_like_name.as_bytes().eq_ignore_ascii_case(b"static") {
+        let (static_class, is_exact) = match &options.static_class_type {
+            StaticClassType::Exact(name) => (Some(*name), true),
+            StaticClassType::Name(name) => (Some(*name), false),
+            StaticClassType::Object(TObject::Named(named)) => (Some(named.name), !named.is_static),
+            StaticClassType::Object(TObject::Enum(enumeration)) => (Some(enumeration.name), true),
+            _ => (options.self_class, false),
+        };
+
+        let Some(static_class) = static_class.and_then(|name| codebase.get_class_like_by_name(name)) else {
+            new_return_type_parts.push(TAtomic::Mixed(TMixed::new()));
+            return;
+        };
+
+        expand_member_reference(static_class.name, member_selector, codebase, options, new_return_type_parts, never_kind);
+        if !is_exact
+            && !static_class.flags.is_final()
+            && let Some(descendants) = codebase.all_class_like_descendants.get(&static_class.name)
+            && descendants.len() <= MAX_LATE_BOUND_DESCENDANTS
+        {
+            for descendant in descendants {
+                expand_member_reference(*descendant, member_selector, codebase, options, new_return_type_parts, never_kind);
+            }
+        }
+
+        return;
+    }
+
     let class_like_name = if class_like_name.as_bytes().eq_ignore_ascii_case(b"parent") {
         options
             .self_class
@@ -870,7 +955,18 @@ fn expand_global_reference(
 }
 
 fn expand_object(object: &mut TObject, codebase: &CodebaseMetadata, options: &TypeExpansionOptions) {
-    resolve_special_class_names(object, codebase, options);
+    let copied_static_type_params = resolve_special_class_names(object, codebase, options);
+    resolve_special_intersection_members(object, codebase, options);
+
+    if let TObject::Named(named) = object
+        && let Some(intersection_types) = named.intersection_types.as_deref_mut()
+    {
+        for intersection_type in intersection_types {
+            if let TAtomic::Object(intersection_object) = intersection_type {
+                let _ = resolve_special_class_names(intersection_object, codebase, options);
+            }
+        }
+    }
 
     let TObject::Named(named) = object else {
         return;
@@ -904,8 +1000,18 @@ fn expand_object(object: &mut TObject, codebase: &CodebaseMetadata, options: &Ty
         return;
     }
 
-    let Some(_guard) = ObjectParamsExpansionGuard::try_new(named.name) else {
-        return;
+    // Pun: only filled-in defaults and required types can recur into the class itself; written type parameters
+    // (`Box<Box<Row>>`) are a finite tree, and their aliases have their own guard.
+    let fills_parameters = class_metadata.is_some_and(|metadata| {
+        named.type_parameters.as_ref().map_or(0, |parameters| parameters.len()) < metadata.template_types.len()
+    });
+    let _guard = if fills_parameters || has_required_intersections {
+        let Some(guard) = ObjectParamsExpansionGuard::try_new(named.name) else {
+            return;
+        };
+        Some(guard)
+    } else {
+        None
     };
 
     if has_required_intersections && let Some(class_metadata) = class_metadata {
@@ -914,7 +1020,7 @@ fn expand_object(object: &mut TObject, codebase: &CodebaseMetadata, options: &Ty
         }
     }
 
-    expand_or_fill_type_parameters(named, class_metadata, codebase, options);
+    expand_or_fill_type_parameters(named, class_metadata, codebase, options, copied_static_type_params);
 }
 
 fn resolve_generic_static_type(
@@ -931,7 +1037,7 @@ fn resolve_generic_static_type(
 
     let special = classify_special_class_name(named.name.as_bytes());
     if matches!(special, SpecialClassName::None) && !named.is_static && !named.is_this {
-        return None;
+        return resolve_generic_static_member(parameter, named, codebase);
     }
 
     if matches!(special, SpecialClassName::None)
@@ -948,15 +1054,52 @@ fn resolve_generic_static_type(
     Some(parameter)
 }
 
+/// Pun: a `static` or `$this` member of an intersection (`Model&static`) on a template receiver
+/// (`class-string<TModel>`, `TModel of Model&Publishable`) resolves to the template, as PHPStan's
+/// `TypeCombinator::intersect()` gives `TModel` for `Model&TModel`: a conjunct the bound already implies is dropped,
+/// any other one stays on the template.
+fn resolve_generic_static_member(
+    parameter: &TGenericParameter,
+    named: &TNamedObject,
+    codebase: &CodebaseMetadata,
+) -> Option<TGenericParameter> {
+    let members = named.intersection_types.as_deref()?;
+    let is_static_member =
+        |member: &TAtomic| matches!(member, TAtomic::Object(TObject::Named(n)) if n.is_static || n.is_this);
+    let TAtomic::Object(TObject::Named(member)) = members.iter().find(|member| is_static_member(member))? else {
+        return None;
+    };
+    if !generic_parameter_can_resolve_static(parameter, member.name, codebase) {
+        return None;
+    }
+
+    let mut primary = named.clone();
+    primary.intersection_types = None;
+    let mut parameter = parameter.clone();
+    for other in std::iter::once(TAtomic::Object(TObject::Named(primary)))
+        .chain(members.iter().filter(|member| !is_static_member(member)).cloned())
+    {
+        let implied = matches!(&other, TAtomic::Object(TObject::Named(n))
+            if n.type_parameters.is_none() && generic_parameter_can_resolve_static(&parameter, n.name, codebase));
+        if !implied {
+            parameter.add_intersection_type(other);
+        }
+    }
+
+    Some(parameter)
+}
+
 fn generic_parameter_can_resolve_static(
     parameter: &TGenericParameter,
     expected_class: Word,
     codebase: &CodebaseMetadata,
 ) -> bool {
     parameter.constraint.types.iter().any(|atomic| match atomic {
-        TAtomic::Object(TObject::Named(object)) => {
-            codebase.is_instance_of(object.name.as_bytes(), expected_class.as_bytes())
-        }
+        // Pun: a bound's intersection members count too, so `static` of `Publishable` resolves to
+        // `TModel of Model&Publishable`
+        TAtomic::Object(TObject::Named(object)) => std::iter::once(object.name)
+            .chain(intersection_object_names(object))
+            .any(|name| codebase.is_instance_of(name.as_bytes(), expected_class.as_bytes())),
         TAtomic::Object(TObject::Enum(object)) => {
             codebase.is_instance_of(object.name.as_bytes(), expected_class.as_bytes())
         }
@@ -1011,21 +1154,27 @@ fn classify_special_class_name(name: &[u8]) -> SpecialClassName {
 }
 
 /// Resolves `static`, `$this`, `self`, and `parent` to their concrete class names.
-fn resolve_special_class_names(object: &mut TObject, codebase: &CodebaseMetadata, options: &TypeExpansionOptions) {
+///
+/// Returns `true` when `type_parameters` were copied directly from `options.static_class_type`.
+fn resolve_special_class_names(
+    object: &mut TObject,
+    codebase: &CodebaseMetadata,
+    options: &TypeExpansionOptions,
+) -> bool {
     let TObject::Named(named) = object else {
-        return;
+        return false;
     };
 
     let special = classify_special_class_name(named.name.as_bytes());
     if matches!(special, SpecialClassName::None) && !named.is_static && !named.is_this {
-        return;
+        return false;
     }
 
     let needs_static_resolution = matches!(special, SpecialClassName::Static | SpecialClassName::This) || named.is_this;
 
     if needs_static_resolution && let StaticClassType::Object(TObject::Enum(static_enum)) = &options.static_class_type {
         *object = TObject::Enum(static_enum.clone());
-        return;
+        return false;
     }
 
     // A pre-bound `static` type also rebinds to an enum receiver, but only when
@@ -1038,11 +1187,11 @@ fn resolve_special_class_names(object: &mut TObject, codebase: &CodebaseMetadata
             || (options.allow_mixin_static_rebind && reaches_through_mixins(static_enum.name, named.name, codebase)))
     {
         *object = TObject::Enum(static_enum.clone());
-        return;
+        return false;
     }
 
     let TObject::Named(named) = object else {
-        return;
+        return false;
     };
 
     let was_this = named.is_this;
@@ -1054,6 +1203,7 @@ fn resolve_special_class_names(object: &mut TObject, codebase: &CodebaseMetadata
             if let Some(self_class) = options.self_class {
                 named.name = self_class;
             }
+            false
         }
         SpecialClassName::Parent => {
             if let Some(self_class) = options.self_class
@@ -1062,10 +1212,63 @@ fn resolve_special_class_names(object: &mut TObject, codebase: &CodebaseMetadata
             {
                 named.name = parent;
             }
+            false
         }
         SpecialClassName::None if named.is_static => resolve_static_type(named, was_this, true, codebase, options),
-        SpecialClassName::None => {}
+        SpecialClassName::None => false,
     }
+}
+
+/// Pun: resolves a `static`, `$this`, `self` or `parent` member of an intersection (`Model&static`), as PHPStan's
+/// `IntersectionType::traverse()` does, and flattens what it resolves to into the intersection: `Model&static` on a
+/// `Model&Publishable` receiver is `Model&Publishable`.
+fn resolve_special_intersection_members(
+    object: &mut TObject,
+    codebase: &CodebaseMetadata,
+    options: &TypeExpansionOptions,
+) {
+    let TObject::Named(named) = object else {
+        return;
+    };
+    let is_special = |member: &TAtomic| {
+        matches!(member, TAtomic::Object(TObject::Named(n))
+            if n.is_static || n.is_this || !matches!(classify_special_class_name(n.name.as_bytes()), SpecialClassName::None))
+    };
+    let Some(members) = named.intersection_types.as_mut().filter(|members| members.iter().any(is_special)) else {
+        return;
+    };
+    let mut resolved: Vec<TAtomic> = Vec::with_capacity(members.len());
+    for member in *std::mem::take(members) {
+        if !is_special(&member) {
+            resolved.push(member);
+            continue;
+        }
+        let TAtomic::Object(mut member) = member else {
+            continue;
+        };
+        let _ = resolve_special_class_names(&mut member, codebase, options);
+        let mut parts = vec![];
+        if let TObject::Named(n) = &mut member
+            && let Some(inner) = n.intersection_types.take()
+        {
+            parts.extend(*inner);
+        }
+        parts.insert(0, TAtomic::Object(member));
+        for part in parts {
+            let duplicate = |name: &[u8]| {
+                name.eq_ignore_ascii_case(named.name.as_bytes())
+                    || resolved.iter().any(|r| {
+                        matches!(r, TAtomic::Object(TObject::Named(r)) if r.name.as_bytes().eq_ignore_ascii_case(name))
+                    })
+            };
+            match &part {
+                TAtomic::Object(TObject::Named(n))
+                    if !n.is_static && !n.is_this && n.type_parameters.is_none() && duplicate(n.name.as_bytes()) => {}
+                _ => resolved.push(part),
+            }
+        }
+    }
+    named.intersection_types = (!resolved.is_empty()).then(|| Box::new(resolved));
 }
 
 /// Resolves a `static` or `$this` type to a named object using the static class type from options.
@@ -1078,7 +1281,7 @@ fn resolve_static_type(
     check_compatibility: bool,
     codebase: &CodebaseMetadata,
     options: &TypeExpansionOptions,
-) {
+) -> bool {
     match &options.static_class_type {
         StaticClassType::Exact(static_class)
             if !check_compatibility || codebase.is_instance_of(static_class.as_bytes(), named.name.as_bytes()) =>
@@ -1088,6 +1291,7 @@ fn resolve_static_type(
                 codebase.get_class_like_by_name(*static_class).map_or(*static_class, |meta| meta.original_name);
             named.is_static = false;
             named.is_this = false;
+            false
         }
         StaticClassType::Object(TObject::Named(static_obj)) => {
             // When `check_compatibility` is false, `named.name` is the literal
@@ -1105,7 +1309,7 @@ fn resolve_static_type(
                             .any(|name| reaches_through_mixins(name, named.name, codebase)));
 
                 if !crosses_mixin {
-                    return;
+                    return false;
                 }
             }
 
@@ -1116,13 +1320,17 @@ fn resolve_static_type(
             // When the receiver reaches the declaring class through `@mixin`, the
             // declaring class's type parameters do not apply to it; the receiver's
             // own parameters (if any) are the correct ones.
-            if crosses_mixin
+            let copied_static_type_params = if crosses_mixin
                 || (static_obj.type_parameters.is_some() && should_use_static_type_params(named, static_obj, codebase))
             {
                 named.type_parameters.clone_from(&static_obj.type_parameters);
-            } else if static_obj.type_parameters.is_none() {
-                use_own_template_bounds(named, static_obj.name, codebase);
-            }
+                true
+            } else {
+                if static_obj.type_parameters.is_none() {
+                    use_own_template_bounds(named, static_obj.name, codebase);
+                }
+                false
+            };
 
             // PHPStan's GenericStaticType::changeBaseClass(): `static<...>` on a class without templates is the class
             if codebase.get_class_like(static_obj.name.as_bytes()).is_some_and(|k| k.template_types.is_empty()) {
@@ -1142,6 +1350,8 @@ fn resolve_static_type(
                 named.is_static = false;
                 named.is_this = false;
             }
+
+            copied_static_type_params
         }
         StaticClassType::Name(static_class)
             if (!check_compatibility || codebase.is_instance_of(static_class.as_bytes(), named.name.as_bytes())) =>
@@ -1152,8 +1362,9 @@ fn resolve_static_type(
             let effectively_final = is_effectively_final(class_metadata, options);
             named.is_static = !effectively_final;
             named.is_this = !effectively_final && is_this_type;
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1286,14 +1497,14 @@ fn should_use_static_type_params(named: &TNamedObject, static_obj: &TNamedObject
         return true;
     };
 
-    let Some(class_metadata) = codebase.get_class_like_by_name(static_obj.name) else {
+    let Some(class_metadata) =
+        codebase.get_class_like_by_name(named.name).or_else(|| codebase.get_class_like_by_name(static_obj.name))
+    else {
         return false;
     };
 
     let templates = &class_metadata.template_types;
 
-    // GenericStaticType keeps the arguments a `static<...>` names; only arguments filled in for omitted ones give way
-    // to the receiver's. An argument that only equals the bound (a method template resolved to it) is still named.
     current_params.len() == templates.len() && current_params.iter().all(TUnion::from_template_fallback)
 }
 
@@ -1303,7 +1514,17 @@ fn expand_or_fill_type_parameters(
     class_metadata: Option<&ClassLikeMetadata>,
     codebase: &CodebaseMetadata,
     options: &TypeExpansionOptions,
+    skip_existing_params: bool,
 ) {
+    // Pun: type arguments copied from `options.static_class_type` belong to the outer receiver and
+    // must not be re-expanded against `static_class_type` itself, which otherwise recurses infinitely
+    // whenever those arguments contain `$this`, `static`, or a compatible late-static object.
+    let start_expand_index = if skip_existing_params {
+        named.type_parameters.as_ref().map_or(0, |parameters| parameters.len())
+    } else {
+        0
+    };
+
     if let Some(class_metadata) = class_metadata {
         let template_count = class_metadata.template_types.len();
         let supplied_count = named.type_parameters.as_ref().map_or(0, |parameters| parameters.len());
@@ -1338,8 +1559,10 @@ fn expand_or_fill_type_parameters(
         }
     }
 
-    if let Some(params) = &mut named.type_parameters {
-        for param in params.iter_mut() {
+    if let Some(params) = &mut named.type_parameters
+        && start_expand_index < params.len()
+    {
+        for param in &mut params[start_expand_index..] {
             expand_union(codebase, param, options);
         }
     }
