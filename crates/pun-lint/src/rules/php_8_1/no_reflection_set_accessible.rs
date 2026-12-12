@@ -2,8 +2,8 @@
 
 use mago_codex::ttype::atomic::{TAtomic, object::TObject};
 use mago_syntax::cst::{
-    Argument, Call, ClassLikeMemberSelector, Expression, Literal, MethodCall, Node, NodeKind,
-    Statement, Variable,
+    Argument, Call, ClassLikeMemberSelector, Expression, Literal, Node, NodeKind, Statement,
+    Variable,
 };
 
 use crate::problem::Safety;
@@ -47,10 +47,22 @@ impl Rule for NoReflectionSetAccessible {
         if !name.value.eq_ignore_ascii_case(b"setAccessible") {
             return;
         }
+        // Removing the statement also removes argument evaluation.
+        let [Argument::Positional(argument)] = call.argument_list.arguments.as_slice() else {
+            return;
+        };
+        if argument.ellipsis.is_some()
+            || !matches!(
+                unparenthesize(argument.value),
+                Expression::Literal(Literal::True(_) | Literal::False(_))
+            )
+        {
+            return;
+        }
         let at = node_span(call).start;
         if !is_object_of(ancestors, call.object, "ReflectionProperty", at)
             && !is_object_of(ancestors, call.object, "ReflectionMethod", at)
-            && !is_inferred_reflection(ctx, call)
+            && !is_inferred_reflection(ctx, call.object)
         {
             return;
         }
@@ -64,22 +76,12 @@ impl Rule for NoReflectionSetAccessible {
     }
 }
 
-fn is_inferred_reflection(ctx: &Context<'_>, call: &MethodCall<'_>) -> bool {
-    // Don't drop receiver evaluation or argument side effects when widening the rule.
-    let object = unparenthesize(call.object);
-    let [Argument::Positional(argument)] = call.argument_list.arguments.as_slice() else {
-        return false;
-    };
-    if argument.ellipsis.is_some()
-        || !matches!(object, Expression::Variable(Variable::Direct(_)))
-        || !matches!(
-            unparenthesize(argument.value),
-            Expression::Literal(Literal::True(_) | Literal::False(_))
-        )
-    {
+fn is_inferred_reflection(ctx: &Context<'_>, object: &Expression<'_>) -> bool {
+    // Only extend the rule to variables: evaluating a receiver can have side effects.
+    let object = unparenthesize(object);
+    if !matches!(object, Expression::Variable(Variable::Direct(_))) {
         return false;
     }
-
     let facts = facts(ctx);
     let Some(ty) = facts.native_type(node_span(object)) else {
         return false;
