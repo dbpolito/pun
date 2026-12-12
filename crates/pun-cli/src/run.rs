@@ -1,3 +1,4 @@
+use crate::baseline::{self, Baseline, Kind};
 use crate::cache::{self, Cache};
 use crate::lint_plan::{self, CliLevel, Engine, On, Plan};
 use crate::render::{Look, RunError, Spinner};
@@ -10,6 +11,7 @@ use pun_lint::problem::ignore::{Ignores, covers};
 use pun_lint::problem::{LineIndex, Problem};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,6 +35,12 @@ pub(crate) struct LintOpts {
     pub(crate) deny_warnings: bool,
     pub(crate) max_warnings: Option<usize>,
     pub(crate) concise: bool,
+    /// `pun lint --generate-baseline [file]`.
+    #[expect(
+        clippy::option_option,
+        reason = "clap: the flag is absent, bare, or given a file"
+    )]
+    pub(crate) generate_baseline: Option<Option<PathBuf>>,
 }
 
 type Run = Result<Option<(Vec<u8>, Vec<&'static str>)>, LintError>;
@@ -134,11 +142,21 @@ struct Processed {
     remaining: Option<FileResult>,
 }
 
+pub(crate) fn stage(a: &FormatArgs, stage: Stage, lint: &LintOpts) -> Result<Exit> {
+    stage_settling(a, stage, lint, None)
+}
+
+/// `stage`, also giving `settled` the digest of each checked file's content as the run left it.
 #[expect(
     clippy::too_many_lines,
     reason = "long; to be split (code audit: functions over 100 lines)"
 )]
-pub(crate) fn stage(a: &FormatArgs, stage: Stage, lint: &LintOpts) -> Result<Exit> {
+pub(crate) fn stage_settling(
+    a: &FormatArgs,
+    stage: Stage,
+    lint: &LintOpts,
+    settled: Option<&mut HashMap<PathBuf, cache::Digest>>,
+) -> Result<Exit> {
     struct StopProbe;
     impl Drop for StopProbe {
         fn drop(&mut self) {
@@ -232,8 +250,30 @@ pub(crate) fn stage(a: &FormatArgs, stage: Stage, lint: &LintOpts) -> Result<Exi
 
     let all = process_in_parallel(&files, blade_on, process);
     drop(spinner);
-    let processed: Vec<Processed> = all.into_iter().collect::<Result<_>>()?;
+    let mut processed: Vec<Processed> = Vec::with_capacity(all.len());
+    let mut failed = None;
+    for r in all {
+        match r {
+            Ok(p) => processed.push(p),
+            Err(e) => drop(failed.get_or_insert(e)),
+        }
+    }
+    if let Some(e) = failed {
+        // The other files' work stands: what they wrote is on disk, so the cache keeps their results. The error
+        // alone is printed, as Pint prints it.
+        if let Some(cache) = cache {
+            cache.save(&processed.iter().map(|p| p.result.rel.as_str()).collect());
+        }
+        return Err(e);
+    }
 
+    if let Some(settled) = settled {
+        for p in &processed {
+            if let Some(d) = p.result.settled {
+                settled.insert(p.result.path.clone(), d);
+            }
+        }
+    }
     let mut remaining = vec![];
     let mut results = vec![];
     for p in processed {
@@ -244,7 +284,38 @@ pub(crate) fn stage(a: &FormatArgs, stage: Stage, lint: &LintOpts) -> Result<Exi
         cache.save(&results.iter().map(|r| r.rel.as_str()).collect());
     }
 
-    let mut unmatched_baseline = 0;
+    let mut unmatched_lint = 0;
+    if lints {
+        // A run over part of the project (paths, `--dirty`, `--diff`, `--staged`) speaks only for the files it linted.
+        let scope: baseline::Scope = (!a.paths.is_empty() || selected.is_some()).then(|| {
+            (results.iter())
+                .filter(|r| scopes(&engines, &r.path).1)
+                .map(|r| r.rel.replace('\\', "/"))
+                .collect()
+        });
+        if let Some(path) = &lint.generate_baseline
+            && !results.iter().any(FileResult::is_error)
+        {
+            return generate_baseline(a, &cfg, path.as_deref(), &results, scope.as_ref(), started);
+        }
+        if let Some(path) = &cfg.lint.baseline {
+            let b = Baseline::read(&cfg.root.join(path), Kind::Lint)?;
+            let mut left = b.left();
+            let rediff = |r: &mut FileResult| rediff(a, &engines, r);
+            let check_only = dry_run && !stage.fix();
+            apply_baseline(
+                &mut left,
+                &mut results,
+                &mut remaining,
+                dry_run,
+                check_only,
+                rediff,
+            )?;
+            unmatched_lint = left.unmatched(scope.as_ref());
+        }
+    }
+
+    let mut unmatched_analyse = 0;
     let mut general = vec![];
     let mut total = files.len();
     if let Stage::Check { .. } = stage
@@ -252,7 +323,7 @@ pub(crate) fn stage(a: &FormatArgs, stage: Stage, lint: &LintOpts) -> Result<Exi
     {
         let paths = selected.as_ref().map_or(&a.paths, |(_, s)| s);
         let analysed = crate::analyse::analyse(&cfg, paths, true)?;
-        unmatched_baseline = analysed.unmatched_baseline;
+        unmatched_analyse = analysed.unmatched_baseline;
         general.clone_from(&analysed.general);
         total = total.max(analysed.files);
         add_findings(&mut results, &analysed, &root);
@@ -269,7 +340,7 @@ pub(crate) fn stage(a: &FormatArgs, stage: Stage, lint: &LintOpts) -> Result<Exi
         elapsed: started.elapsed(),
         github: a.github_actions && human,
         concise: lint.concise,
-        unmatched_baseline,
+        unmatched_baseline: (unmatched_lint, unmatched_analyse),
         general: &general,
     };
     report::emit(
@@ -280,9 +351,180 @@ pub(crate) fn stage(a: &FormatArgs, stage: Stage, lint: &LintOpts) -> Result<Exi
         a.output_to_file.as_deref(),
         a.output_format.as_deref(),
     )?;
+    if lint.generate_baseline.is_some() && !a.quiet {
+        // Reached only when a file failed: a baseline without that file's problems would hide too little.
+        let failed = results.iter().filter(|r| r.is_error()).count();
+        let look = Look::stderr(a.color());
+        let glyph = look.paint(crate::render::Role::Warning, look.glyph("⚠", "!"));
+        eprintln!(
+            "{glyph} No baseline written: {} failed; fix {} and run `pun lint --generate-baseline` again",
+            crate::agent::count(failed, "file"),
+            if failed == 1 { "it" } else { "them" },
+        );
+    }
     let exit = exit(stage, a, lint, &ctx, &results);
     eprint!("{}", base.profile_report());
     Ok(exit)
+}
+
+/// The message of a token rule's baseline entry: those rules report a file, not each place they change.
+const TOKEN_FIX: &str = "the rule's fix changes this file";
+
+/// The lint rule IDs among a file's fixers.
+fn lint_ids(applied: &[&'static str]) -> impl Iterator<Item = &'static str> {
+    (applied.iter())
+        .map(|n| pun_config::rule_of(n).unwrap_or(n))
+        .filter(|id| id.starts_with("lint/"))
+}
+
+/// Each lint problem of a dry run's `results` as (file, rule, message): the native rules' problems, and each token
+/// rule that would change a file, once per file.
+fn lint_problems(results: &[FileResult]) -> Vec<(&str, &str, &str)> {
+    let mut out = vec![];
+    for r in results {
+        let problems = (r.problems.iter()).filter(|p| p.rule.starts_with("lint/"));
+        out.extend(problems.map(|p| (r.rel.as_str(), p.rule.as_str(), p.message.as_str())));
+        if r.status == Status::Fixed {
+            out.extend(lint_ids(&r.applied).map(|id| (r.rel.as_str(), id, TOKEN_FIX)));
+        }
+    }
+    out
+}
+
+/// Hides the lint problems the baseline covers, after the `@pun-ignore` comments: native problems, and the token
+/// rules a dry run (or `--fix` left for later) would apply. Fixes `--fix` applied are not problems and stay. A file
+/// that still changes without the hidden rules gets its diff from `rediff` when the run only checks (`check_only`).
+fn apply_baseline(
+    left: &mut baseline::Left,
+    results: &mut [FileResult],
+    remaining: &mut Vec<FileResult>,
+    dry_run: bool,
+    check_only: bool,
+    mut rediff: impl FnMut(&mut FileResult) -> Result<()>,
+) -> Result<()> {
+    let drop_fixers = |r: &mut FileResult, left: &mut baseline::Left| {
+        let rel = r.rel.clone();
+        r.applied.retain(|n| {
+            let id = pun_config::rule_of(n).unwrap_or(n);
+            !(id.starts_with("lint/") && left.take(&rel, id, TOKEN_FIX))
+        });
+    };
+    for r in results.iter_mut() {
+        let rel = r.rel.clone();
+        (r.problems)
+            .retain(|p| !(p.rule.starts_with("lint/") && left.take(&rel, &p.rule, &p.message)));
+        if dry_run && r.status == Status::Fixed {
+            let before = r.applied.len();
+            drop_fixers(r, left);
+            if r.applied.is_empty() {
+                no_changes(r);
+            } else if check_only && r.applied.len() < before {
+                rediff(r)?;
+            }
+        }
+    }
+    for r in remaining.iter_mut() {
+        drop_fixers(r, left);
+    }
+    remaining.retain(|r| !r.applied.is_empty());
+    Ok(())
+}
+
+fn no_changes(r: &mut FileResult) {
+    r.status = Status::NoChanges;
+    r.diff.clear();
+    r.line = 0;
+}
+
+/// A checked file's diff without the token rules the baseline hides: its format rules and the token rules still in
+/// `r.applied` run again on the file, which a check leaves as it was.
+fn rediff(a: &FormatArgs, e: &Engines, r: &mut FileResult) -> Result<()> {
+    let code = std::fs::read(&r.path)?;
+    let (in_format, _) = scopes(e, &r.path);
+    let on = (e.plan.as_ref()).map_or_else(BTreeMap::new, |plan| plan.for_file(&r.path));
+    let mut token = token_rules(&on, false, false);
+    token.retain(|t| r.applied.iter().any(|n| *n == t.name));
+    let p = e.pipelines.get(in_format, &token)?;
+    let fixed = isolated(|| run_file(&p, &r.path, &code))
+        .ok()
+        .transpose()?
+        .and_then(Result::ok)
+        .flatten();
+    match fixed {
+        Some((new, _)) => {
+            r.diff = shown_diff(a, &r.path, Path::new(&r.rel), &code, &new);
+            r.line = crate::github::first_changed_line(&code, &new);
+        }
+        None => no_changes(r),
+    }
+    Ok(())
+}
+
+/// The unified diff of a file from `old` to `new` (`-v`), named by its relative path in agent mode.
+fn shown_diff(a: &FormatArgs, path: &Path, rel: &Path, old: &[u8], new: &[u8]) -> String {
+    if a.verbose == 0 {
+        return String::new();
+    }
+    report::diff_bytes(old, new, if crate::agent::enabled() { rel } else { path })
+}
+
+/// `pun lint --generate-baseline [file]`: every lint problem into the baseline; nothing is reported, the exit code
+/// is 0.
+fn generate_baseline(
+    a: &FormatArgs,
+    cfg: &Config,
+    path: Option<&Path>,
+    results: &[FileResult],
+    scope: Option<&HashSet<String>>,
+    started: std::time::Instant,
+) -> Result<Exit> {
+    let path = match path {
+        Some(path) => path.to_path_buf(),
+        None => PathBuf::from(
+            cfg.lint
+                .baseline
+                .as_deref()
+                .unwrap_or(Kind::Lint.default_file()),
+        ),
+    };
+    let problems = lint_problems(results);
+    let file = cfg.root.join(&path);
+    let old = baseline::previous(&file, Kind::Lint, scope)?;
+    Baseline::of(problems.iter().copied())
+        .keeping(old, scope)
+        .write(&file, Kind::Lint)?;
+    let counted = crate::agent::count(problems.len(), "problem");
+    let files = problems.iter().filter(|p| p.2 == TOKEN_FIX).count();
+    let files_note = (files > 0).then(|| {
+        let entries = crate::render::plural(files, "entry", "entries");
+        format!(
+            "{entries} for PHP-CS-Fixer rules: each counts a file, not its problems, so a new problem in a listed file stays hidden"
+        )
+    });
+    let shown = path.display();
+    if a.quiet {
+        return Ok(Exit::Success);
+    }
+    if crate::agent::enabled() {
+        let mut detail = vec![format!("baseline {shown} written with {counted}")];
+        detail.extend(files_note);
+        print!("{}", crate::agent::render("ok", &detail, "", &[], false));
+        return Ok(Exit::Success);
+    }
+    let mut message = format!("Baseline generated with {counted} in {shown}");
+    if cfg.lint.baseline.as_deref() != Some(path.to_string_lossy().as_ref()) {
+        let _ = write!(
+            message,
+            "; add `baseline = \"{shown}\"` under [lint] in pun.toml to use it"
+        );
+    }
+    let r = crate::render::Renderer::new(Look::stdout(a.color()), &cfg.root);
+    let elapsed = started.elapsed().as_secs_f64();
+    print!("{}", r.done(&format!("{message} ({elapsed:.2}s)")));
+    if let Some(note) = files_note {
+        println!("  {note}");
+    }
+    Ok(Exit::Success)
 }
 
 /// The lint plan, or the config error that names every format and lint rule Pun hasn't ported.
@@ -684,6 +926,11 @@ fn scan_project(cfg: &Config, files: &[PathBuf]) -> Arc<pun_lint::rules::facts::
     for a in &project.autoloaded {
         by_class.entry(&a.class).or_insert(&a.path);
     }
+    // Registered after Composer's own loader, so a class the project's autoloader finds wins.
+    let rector = rector_classmap(&cfg.root);
+    for (class, path) in &rector {
+        by_class.entry(class).or_insert(path);
+    }
     let psr0 = project.autoloaded.iter().any(|a| a.psr0);
     let autoload = |class: &[u8]| {
         let path = by_class.get(class).or_else(|| {
@@ -710,6 +957,20 @@ fn composer_classmap(root: &Path) -> Vec<(Vec<u8>, PathBuf)> {
             (class.into_bytes(), path)
         })
         .collect()
+}
+
+/// rector/rector autoloads only its `bootstrap.php`, which hands `Rector\` and `RectorPrefix…` classes to the
+/// Composer autoloader bundled in the package (`vendor/rector/rector/vendor/autoload.php`) and no other class, so
+/// its rules and their dependencies are in no map of the project's (#285).
+fn rector_classmap(root: &Path) -> Vec<(Vec<u8>, PathBuf)> {
+    let package = root.join("vendor/rector/rector");
+    if !composer_files(root).contains(&package.join("bootstrap.php")) {
+        return Vec::new();
+    }
+    let mut classmap = composer_classmap(&package);
+    classmap
+        .retain(|(class, _)| class.starts_with(b"rector\\") || class.starts_with(b"rectorprefix"));
+    classmap
 }
 
 fn composer_files(root: &Path) -> Vec<PathBuf> {
@@ -867,7 +1128,8 @@ fn process_cached(
         } else {
             cache::decode(&found, path.clone(), rel.to_string(), &code)
         };
-        if let Some(result) = result {
+        if let Some(mut result) = result {
+            result.settled = Some(cache::hash(&code));
             return Ok(Processed {
                 result,
                 remaining: None,
@@ -1095,29 +1357,31 @@ fn process_file(
         }
     }
 
-    let diff = |old: &[u8], new: &[u8]| {
-        if a.verbose == 0 {
-            return String::new();
-        }
-        report::diff_bytes(
-            old,
-            new,
-            if crate::agent::enabled() {
-                rel_path
-            } else {
-                path
-            },
-        )
-    };
+    let diff = |old: &[u8], new: &[u8]| shown_diff(a, path, rel_path, old, new);
     if now != code {
         r.diff = diff(&code, &now);
         r.line = crate::github::first_changed_line(&code, &now);
         r.applied = applied;
         r.status = Status::Fixed;
         if !dry_run {
-            replace(path, &now).map_err(|_| crate::pint_error::PintError::Write(path.clone()))?;
+            match replace(path, &code, &now) {
+                Ok(()) => {}
+                Err(e)
+                    if e.get_ref().is_some_and(
+                        <dyn std::error::Error + Send + Sync>::is::<ChangedOnDisk>,
+                    ) =>
+                {
+                    // Saved over since it was read (an editor, a watcher): the save wins, and the run says so.
+                    let mut changed = FileResult::new(path.clone(), rel.clone());
+                    changed.status = Status::Exception;
+                    changed.message = format!("{ChangedOnDisk}");
+                    return Ok(done(changed));
+                }
+                Err(_) => return Err(crate::pint_error::PintError::Write(path.clone()).into()),
+            }
         }
     }
+    r.settled = Some(cache::hash(if dry_run { &code } else { &now }));
     if !problems.is_empty() {
         r.source =
             String::from_utf8_lossy(if unchanged_on_disk { &code } else { &now }).into_owned();
@@ -1157,12 +1421,20 @@ fn process_file(
 /// Swaps `bytes` in for the file at `path` through a private sibling that takes the file's group and mode before the
 /// rename. Without such a sibling (a read-only directory, or a group the sibling can't take) the file is rewritten in
 /// place, which keeps its inode and so its owner, group and mode.
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn replace(path: &Path, read: &[u8], bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
-    let target = std::fs::OpenOptions::new().write(true).open(path)?;
+    let mut target = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
     let meta = target.metadata()?;
+    let mut now = Vec::with_capacity(read.len());
+    target.read_to_end(&mut now)?;
     drop(target);
+    if now != read {
+        return Err(std::io::Error::other(ChangedOnDisk));
+    }
     let Ok((tmp, mut file)) = private_sibling(path) else {
         return std::fs::write(path, bytes);
     };
@@ -1178,6 +1450,20 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .and_then(|()| std::fs::rename(&tmp, path));
     written.inspect_err(|_| drop(std::fs::remove_file(&tmp)))
 }
+
+/// A file to fix changed on disk after it was read, so the fix (made to the old content) isn't written.
+#[derive(Debug)]
+struct ChangedOnDisk;
+
+impl std::fmt::Display for ChangedOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(
+            "the file changed while pun was fixing it, so nothing was written; run pun again",
+        )
+    }
+}
+
+impl std::error::Error for ChangedOnDisk {}
 
 /// Writes a file Pun generates (a report, a baseline) at `path`, unless `path` is a symlink in the project (the
 /// current directory) that leads out of it, or nowhere: a checkout can carry such a link to aim the write elsewhere.
@@ -1195,7 +1481,29 @@ pub(crate) fn write_generated(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
             "it is a symlink that leads outside the project",
         ));
     }
-    std::fs::write(path, bytes)
+    // A regular file (or a new one) is swapped in whole, so a run reading it meanwhile (a baseline under a parallel
+    // `pun check`) never sees half of it; anything else (a link, `/dev/stdout`) is written through.
+    match abs.symlink_metadata() {
+        Ok(m) if m.is_file() => swap_in(path, bytes, Some(m.permissions())),
+        // A missing directory fails the write, as Pint's file_put_contents() does: swap_in() would create it.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && abs.parent().is_some_and(Path::is_dir) =>
+        {
+            swap_in(path, bytes, None)
+        }
+        _ => std::fs::write(path, bytes),
+    }
+}
+
+/// Writes `bytes` to `path` through a new sibling renamed over it (the permissions a new file gets), then gives it
+/// `mode`, the replaced file's.
+fn swap_in(path: &Path, bytes: &[u8], mode: Option<std::fs::Permissions>) -> std::io::Result<()> {
+    pun_packages::fetch::store(path, bytes)?;
+    match mode {
+        Some(mode) => std::fs::set_permissions(path, mode),
+        None => Ok(()),
+    }
 }
 
 /// A new file beside `path` that only its owner can open, under a random name. It is created exclusively, so an entry
@@ -1399,7 +1707,7 @@ mod tests {
         };
         std::fs::write(&file, "old").unwrap();
         std::fs::set_permissions(&file, mode(0o640)).unwrap();
-        super::replace(&file, b"new").unwrap();
+        super::replace(&file, b"old", b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -1408,14 +1716,24 @@ mod tests {
         assert_eq!(names(), ["a.php"]);
 
         std::fs::set_permissions(&dir, mode(0o555)).unwrap();
-        super::replace(&file, b"in place").unwrap();
+        super::replace(&file, b"new", b"in place").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"in place");
         std::fs::set_permissions(&dir, mode(0o755)).unwrap();
 
-        std::fs::set_permissions(&file, mode(0o444)).unwrap();
-        assert!(super::replace(&file, b"refused").is_err());
+        // Saved over since it was read: the save stays.
+        let e = super::replace(&file, b"what was read", b"fixed").unwrap_err();
+        assert!(
+            e.get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<super::ChangedOnDisk>)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"in place");
         assert_eq!(names(), ["a.php"]);
+
+        std::fs::set_permissions(&file, mode(0o444)).unwrap();
+        assert!(super::replace(&file, b"in place", b"refused").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"in place");
+        assert_eq!(names(), ["a.php"]);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1435,7 +1753,7 @@ mod tests {
         let planted = dir.join(format!(".a.php.pun-{}", std::process::id()));
         std::os::unix::fs::symlink(&outside, &planted).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        super::replace(&file, b"new").unwrap();
+        super::replace(&file, b"old", b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -1470,7 +1788,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2755)).unwrap();
         assert_eq!(std::fs::metadata(dir.join(".")).unwrap().gid(), other);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
-        super::replace(&file, b"new").unwrap();
+        super::replace(&file, b"old", b"new").unwrap();
         let meta = std::fs::metadata(&file).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(

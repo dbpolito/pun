@@ -1,0 +1,1 @@
+# Errors PHPStan reports that Pun does not (-) or the reverse (+), one per line: case ± file:line identifier message # reason

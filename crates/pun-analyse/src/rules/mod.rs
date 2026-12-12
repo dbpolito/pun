@@ -1,6 +1,10 @@
 mod anonymous;
+mod argument_based;
+mod array_chunk;
 mod array_column;
 mod array_fill;
+mod array_keys;
+mod array_merge;
 mod array_sum;
 mod arrays;
 mod assert_tags;
@@ -14,8 +18,10 @@ mod class_names;
 mod class_reflection;
 mod class_tags;
 mod classes;
+mod compact;
 mod conditional_return;
 mod constants;
+mod current;
 mod date_format;
 mod date_interval;
 mod date_time;
@@ -26,11 +32,13 @@ mod declaration_purity;
 mod declarations;
 mod declared;
 mod deprecations;
+mod disallowed;
 mod doc;
 mod driver;
 mod dynamic_fetch;
 mod enum_methods;
 mod enums;
+mod exception_codes;
 mod facts;
 mod flip_intersect;
 mod function_callable;
@@ -39,8 +47,11 @@ mod functions;
 mod generics;
 mod hierarchy;
 mod identifiers;
+mod implode;
+mod in_array;
 mod include_file;
 mod infer;
+mod ini_get;
 mod internal;
 mod internal_usage;
 mod invalid_throws;
@@ -59,11 +70,13 @@ mod params;
 mod phpdoc_tags;
 mod phpdoc_types;
 mod printf_helper;
+mod proc_open;
 mod properties;
 mod property_access;
 mod property_hooks;
 mod purity_points;
 mod randomizer;
+mod range;
 mod readonly_init;
 mod reflection;
 mod regex_shapes;
@@ -76,10 +89,12 @@ mod selector;
 mod set_hook;
 mod signatures;
 mod statements;
+mod str_containing;
 mod strict;
 mod syntax;
 mod through_static;
 mod type_aliases;
+mod type_coverage;
 mod types;
 mod unset;
 mod unused_trait;
@@ -112,6 +127,7 @@ use statements::{Frame, FrameKind};
 pub(crate) use dead_code::conditions_in_traits;
 pub(crate) use dead_code::impure_points;
 pub(crate) use dead_code::{dependency_keys, key_symbol};
+pub use disallowed::Disallowed;
 pub(crate) use driver::Switches;
 pub(crate) use driver::{Checks, Natives, check_file};
 pub(crate) use facts::Comments;
@@ -123,6 +139,8 @@ pub use larastan::{Larastan, LarastanSwitches};
 pub(crate) use named_argument::is_call_record as is_named_argument_call;
 pub(crate) use named_argument::resolve as renamed_named_arguments;
 pub(crate) use reflection::builtins;
+pub use type_coverage::TypeCoverage;
+pub(crate) use type_coverage::finish as type_coverage_finish;
 pub(crate) use unused_trait::unused_traits;
 
 pub(crate) fn reports(identifier: &str) -> bool {
@@ -149,6 +167,7 @@ pub(crate) fn reports(identifier: &str) -> bool {
         || date_interval::IDENTIFIERS.contains(&identifier)
         || date_time::IDENTIFIERS.contains(&identifier)
         || by_ref_foreach::IDENTIFIERS.contains(&identifier)
+        || disallowed::IDENTIFIERS.contains(&identifier)
 }
 
 pub(crate) const DISCOVERING_SYMBOLS_TIP: &str =
@@ -275,6 +294,7 @@ pub(crate) struct Checker<'a, 'arena> {
     level: u8,
     switches: driver::Switches,
     larastan: Option<&'a Larastan>,
+    type_coverage: Option<&'a TypeCoverage>,
     larastan_state: larastan::State,
     internal: Option<&'a internal::Names>,
     unreachable: dead_code::UnreachableStatements,
@@ -288,6 +308,7 @@ pub(crate) struct Checker<'a, 'arena> {
     toggled: &'a driver::Toggled,
     by_ref_foreach: by_ref_foreach::Entries,
     method_rules: crate::MethodRules,
+    disallowed: Option<&'a disallowed::Disallowed>,
     errors: Vec<Error>,
 }
 

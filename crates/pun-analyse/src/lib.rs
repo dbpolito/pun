@@ -7,6 +7,7 @@ mod extension;
 mod larastan;
 mod laravel;
 mod mago;
+mod mockery;
 mod parser;
 mod project;
 mod relative_path;
@@ -22,13 +23,14 @@ pub use codebase::CouldNotReadFile;
 pub use extension::AnalyseExtension;
 pub use laravel::Laravel;
 pub use mago::{Dumped, MagoIssue, MagoRun, run_mago};
+pub use mockery::Mockery;
 pub use project::{
     ExceptionChecks, Exceptions, MethodRules, Project, ProjectOptions, Reported, StrictRules,
     TooWide,
 };
 pub use pun_tokens::PhpVersion;
 pub use relative_path::RelativePath;
-pub use rules::{Larastan, LarastanSwitches};
+pub use rules::{Disallowed, Larastan, LarastanSwitches, TypeCoverage};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Error {
@@ -105,6 +107,14 @@ pub fn analyse_project(project: &Project) -> Result<Analysis, CouldNotReadFile> 
             .contains(crate::ProjectOptions::REPORT_IGNORES_WITHOUT_COMMENTS),
         project.method_rules.renamed_named_arguments,
     );
+    let errors = rules::type_coverage_finish(
+        project.type_coverage.as_ref(),
+        errors,
+        &sources,
+        project
+            .options
+            .contains(crate::ProjectOptions::REPORT_IGNORES_WITHOUT_COMMENTS),
+    );
     std::thread::spawn(move || drop((codebase, sources)));
     let analysed: Vec<String> = project.analysed.iter().map(|p| display(p)).collect();
     let errors = rules::conditions_in_traits(errors);
@@ -150,7 +160,8 @@ pub(crate) fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-fn php_files(dir: &Path, extensions: &[String]) -> Vec<PathBuf> {
+/// The files under `dir` with one of `extensions`, sorted, as PHPStan's directory walk finds them.
+pub fn php_files(dir: &Path, extensions: &[String]) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

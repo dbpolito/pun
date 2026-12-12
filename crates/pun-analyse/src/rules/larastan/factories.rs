@@ -16,6 +16,7 @@ const MODEL: &[u8] = b"Illuminate\\Database\\Eloquent\\Model";
 const FACTORY: &[u8] = b"Illuminate\\Database\\Eloquent\\Factories\\Factory";
 const ELOQUENT_COLLECTION: &[u8] = b"Illuminate\\Database\\Eloquent\\Collection";
 const SOFT_DELETES: &[u8] = b"Illuminate\\Database\\Eloquent\\SoftDeletes";
+const HAS_FACTORY: &[u8] = b"Illuminate\\Database\\Eloquent\\Factories\\HasFactory";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Single {
@@ -70,18 +71,71 @@ pub(super) fn model_factory(
             }
         }
     };
-    let factory = factory_class(codebase, model)?;
+    // Larastan's getFactoryReflection(): an override of `newFactory()` first (HasFactory's own returns its unresolved
+    // TFactory), then HasFactory's `factory()`, whose TFactory names a concrete factory when the model binds it (`@use
+    // HasFactory<UserFactory>`), and the naming convention: the convention first for a model that only inherits the
+    // trait, so `Dog extends Animal` gets `DogFactory`. Nothing Larastan can use makes the call an ErrorType.
+    let overridden = !declared_by_has_factory(codebase, model, b"newfactory");
+    let bound = || factory_class(codebase, model, b"factory");
+    let named = || naming_factory(codebase, model);
+    let found = overridden
+        .then(|| factory_class(codebase, model, b"newFactory"))
+        .flatten();
+    let found = if factory_generic_bound(codebase, model) {
+        found.or_else(bound).or_else(named)
+    } else {
+        found.or_else(named).or_else(bound)
+    };
+    let Some(factory) = found else {
+        return Some(mago_codex::ttype::get_error());
+    };
     factory_type(codebase, invocation, factory.as_bytes(), single)
 }
 
-fn factory_class(codebase: &CodebaseMetadata, model: &[u8]) -> Option<mago_word::Word> {
+/// Whether `model`'s `method` (lowercase) is HasFactory's own.
+fn declared_by_has_factory(codebase: &CodebaseMetadata, model: &[u8], method: &[u8]) -> bool {
+    codebase
+        .get_class_like(model)
+        .and_then(|k| k.declaring_method_ids.get(&word(method)))
+        .is_some_and(|m| {
+            m.get_class_name()
+                .as_bytes()
+                .eq_ignore_ascii_case(HAS_FACTORY)
+        })
+}
+
+/// Larastan's isFactoryGenericBoundTo(): HasFactory's TFactory is bound on `model` when the model uses the trait
+/// itself (the method appears in it), `factory()` is not HasFactory's, or the model has a static `$factory`.
+fn factory_generic_bound(codebase: &CodebaseMetadata, model: &[u8]) -> bool {
+    let Some(k) = codebase.get_class_like(model) else {
+        return false;
+    };
+    let Some(appearing) = k.appearing_method_ids.get(&word(b"factory")) else {
+        return false;
+    };
+    appearing
+        .get_class_name()
+        .as_bytes()
+        .eq_ignore_ascii_case(k.name.as_bytes())
+        || !declared_by_has_factory(codebase, model, b"factory")
+        || codebase
+            .get_declaring_property(model, b"$factory")
+            .is_some_and(|p| p.flags.is_static())
+}
+
+/// The concrete factory `method` of `model` returns, as Larastan's getFactoryFromMethodReturnType() finds it.
+fn factory_class(
+    codebase: &CodebaseMetadata,
+    model: &[u8],
+    method: &[u8],
+) -> Option<mago_word::Word> {
     let k = codebase.get_class_like(model)?;
-    if codebase.method_exists(model, b"newFactory") {
+    if codebase.method_exists(model, method) {
         let returned = super::forwards::method_type(
             codebase,
             model,
             &TNamedObject::new(k.original_name),
-            b"newFactory",
+            method,
             None,
         );
         let classes: Vec<_> = returned
@@ -105,6 +159,12 @@ fn factory_class(codebase: &CodebaseMetadata, model: &[u8]) -> Option<mago_word:
             return Some(*factory);
         }
     }
+    None
+}
+
+/// Larastan's getFactoryFromNamingConvention(): Factory::resolveFactoryName() of the model, if that class exists.
+fn naming_factory(codebase: &CodebaseMetadata, model: &[u8]) -> Option<mago_word::Word> {
+    let k = codebase.get_class_like(model)?;
     let name = String::from_utf8_lossy(k.original_name.as_bytes()).into_owned();
     let relative = name
         .strip_prefix("App\\Models\\")

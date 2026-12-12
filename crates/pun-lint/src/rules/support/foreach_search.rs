@@ -6,6 +6,7 @@ use mago_syntax::cst::{
 use crate::Context;
 use crate::rules::support::expressions::{equal, is_constant, operand, text};
 use crate::rules::support::phpdoc_writer::native_expr_type;
+use crate::rules::support::side_effects::writes_variable;
 use crate::rules::support::statement_edits::replace_run;
 use crate::rules::support::statement_edits::{List, body_list, expression, holder_list, if_view};
 use crate::rules::support::values::is_native_array;
@@ -66,7 +67,12 @@ fn parts<'a>(ctx: &Context<'_>, foreach: &'a Foreach<'a>) -> Option<Loop<'a>> {
         return None;
     };
     let view = if_view(ctx.source, r#if);
-    if view.else_.is_some() || !view.elseifs.is_empty() || view.stmts.nop {
+    // Rector 2.9.2: the arrow function captures by value, so a write in the condition would be lost.
+    if view.else_.is_some()
+        || !view.elseifs.is_empty()
+        || view.stmts.nop
+        || writes_variable(view.condition)
+    {
         return None;
     }
     let (key, value) = match &foreach.target {
@@ -86,7 +92,7 @@ fn parts<'a>(ctx: &Context<'_>, foreach: &'a Foreach<'a>) -> Option<Loop<'a>> {
 /// native type that is an array, such as `$this->items()` of a method declared `: array`. A variable keeps the first
 /// test only: Pun/any_referenced leaves one with a reference alias alone.
 fn array_subject(ctx: &Context<'_>, ancestors: &[Node<'_, '_>], l: &Loop<'_>, at: usize) -> bool {
-    is_native_array(ancestors, l.subject, at)
+    is_native_array(ctx, ancestors, l.subject, at)
         || (!matches!(l.subject, Expression::Variable(_))
             && native_expr_type(ctx, l.subject).is_some_and(|t| t.is_array().yes()))
 }
